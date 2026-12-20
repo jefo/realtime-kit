@@ -56,6 +56,59 @@ bun run example:bridge    # Binance WS -> normalized events -> SSE, localhost:87
 bun run example:terminal  # Svelte terminal dashboard, localhost:5190
 ```
 
+### Live terminal: one stream, two panels
+
+![Live terminal: one SSE stream updates a candlestick chart and a quotes panel](examples/live-terminal/docs/screenshot.png)
+
+A live Svelte demo where **one SSE session** feeds a candlestick chart, a quotes
+panel and a stream log. It subscribes to 12 logical streams (`kline` and `quote`
+for six symbols) and updates both panels from the same connection.
+
+```bash
+# terminal 1
+bun run example:live-server   # API + SSE on http://localhost:8791
+
+# terminal 2
+bun run example:live          # Vite on http://localhost:5191 (proxies /rt and /api)
+```
+
+For a single process, build the demo and let the Bun server serve it:
+
+```bash
+bun run example:live:build
+bun run example:live-server
+# open http://localhost:8791
+```
+
+The same server also exposes the data used by the Maximus Arena client:
+
+- `GET /api/funding` — Binance USD-M `premiumIndex` + 24h ticker, crypto
+  perpetuals only, refreshed every 10 s;
+- `GET /api/funding-matrix` — the same funding data as an asset × exchange
+  matrix (Binance / OKX / Bybit), used by the old Maximus table design;
+- `GET /api/liquidations` — public OKX liquidation history across 10 major
+  pairs, with 1h/4h/12h/24h windows, hourly series for the chart and the latest
+  100 events;
+- `GET /api/ticker?symbols=BTCUSDT,ETHUSDT` — 24h quote stats;
+- `GET /udf` — UDF history/config for TradingView-compatible charts.
+
+The demo uses public Binance spot market data by default. Set
+`MARKET=futures` if your host can reach USD-M futures streams (some regions
+block them). It needs a running Bun server: a static host alone is not enough.
+The chart is
+[`lightweight-charts`](https://github.com/tradingview/lightweight-charts)
+(Apache-2.0), not the proprietary TradingView Charting Library.
+
+Deploy the server to any host that runs containers or Bun (Fly.io, Render, a
+VPS). The included Dockerfile builds the SPA and serves it from the same Bun
+process:
+
+```bash
+docker build -f examples/live-terminal/Dockerfile -t rtk-live .
+docker run --rm -p 8791:8791 rtk-live
+# open http://localhost:8791
+```
+
 The terminal demo uses mock data and has no backend. A manual Pages workflow
 builds and deploys it: enable **Settings → Pages → Source: GitHub Actions**, then
 run the `pages` workflow from the Actions tab.
