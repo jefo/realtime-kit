@@ -60,9 +60,11 @@ bun run example:terminal  # Svelte terminal dashboard, localhost:5190
 
 ![Live terminal: one SSE stream updates a candlestick chart and a quotes panel](examples/live-terminal/docs/screenshot.png)
 
-A live Svelte demo where **one SSE session** feeds a candlestick chart, a quotes
-panel and a stream log. It subscribes to 12 logical streams (`kline` and `quote`
-for six symbols) and updates both panels from the same connection.
+A live Svelte demo where **one SSE session** feeds a price chart, a quotes panel
+and a stream log. It subscribes to 12 logical streams (`kline` and `quote` for
+six symbols) and updates both panels from the same connection. The chart supports
+candles, line and area views plus `1m`–`1d` timeframes; switching the pair keeps
+the session, switching the timeframe replaces it with new kline subscriptions.
 
 ```bash
 # terminal 1

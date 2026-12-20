@@ -3,14 +3,17 @@
 A live Svelte demo that proves one thing: **one SSE session can drive two
 independent panels**.
 
-- Candlestick chart: `lightweight-charts` on Binance klines.
+- Price chart: `lightweight-charts` on Binance klines, with six timeframes
+  (`1m`, `5m`, `15m`, `1h`, `4h`, `1d`) and three views (candles, line, area).
 - Quotes panel: bid / ask / spread for six symbols.
 - Stream log: both `kline` and `quote` events from the same session.
 - Proof strip: one session, 12 logical subscriptions, one upstream WebSocket.
 
 Clicking a row switches the chart. The session id stays the same: the client
 already has a kline subscription for every symbol, so switching does not open a
-new connection.
+new connection. Changing the timeframe replaces that one session with a new set
+of twelve subscriptions — six quotes and six klines for the selected interval —
+and loads the matching history from `/api/history`.
 
 ## Run
 

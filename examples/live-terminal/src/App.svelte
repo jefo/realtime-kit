@@ -83,11 +83,23 @@
     market: string;
   };
 
+  type Timeframe = (typeof TIMEFRAMES)[number];
+  type ChartStyle = "candles" | "line" | "area";
+  type PriceSeries = ISeriesApi<"Candlestick"> | ISeriesApi<"Line"> | ISeriesApi<"Area">;
+
   const SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
-  const INTERVAL = "1m";
+  const TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"] as const;
+  const CHART_STYLES: Array<{ id: ChartStyle; label: string }> = [
+    { id: "candles", label: "Candles" },
+    { id: "line", label: "Line" },
+    { id: "area", label: "Area" },
+  ];
   const MAX_LOG = 7;
 
   let selected = $state("BTCUSDT");
+  let interval = $state<Timeframe>("1m");
+  let chartStyle = $state<ChartStyle>("candles");
+  let historyLoading = $state(false);
   let quoteRows = $state<QuoteRow[]>([]);
   let logRows = $state<LogRow[]>([]);
   let stats = $state<Stats>({
@@ -109,7 +121,7 @@
   let chartEl = $state<HTMLDivElement | null>(null);
 
   let chart: IChartApi | null = null;
-  let candles: ISeriesApi<"Candlestick"> | null = null;
+  let priceSeries: PriceSeries | null = null;
   let volume: ISeriesApi<"Histogram"> | null = null;
   let client: SubscriptionsClient | null = null;
 
@@ -118,11 +130,20 @@
   const history = new Map<string, Bar[]>();
   const lastBarTime = new Map<string, number>();
   let historyReady = "";
+  let subscribeToken = 0;
 
   let logSeq = 0;
   let pendingLog: LogRow[] = [];
   let counters = { events: 0, kline: 0, quote: 0 };
   let disposed = false;
+
+  function barKey(symbol: string, timeframe: string): string {
+    return `${symbol}:${timeframe}`;
+  }
+
+  function activeKey(): string {
+    return barKey(selected, interval);
+  }
 
   const badgeStatus = $derived(
     connection === "live"
@@ -207,6 +228,13 @@
     };
   }
 
+  function toLine(bar: Bar) {
+    return {
+      time: bar.time as UTCTimestamp,
+      value: bar.close,
+    };
+  }
+
   function toVolume(bar: Bar) {
     return {
       time: bar.time as UTCTimestamp,
@@ -218,47 +246,116 @@
     };
   }
 
-  function applyHistory(symbol: string): void {
-    if (!candles || !volume) return;
-    const bars = history.get(symbol) ?? [];
-    candles.setData(bars.map(toCandle));
+  function setPriceSeriesData(series: PriceSeries, bars: Bar[], style: ChartStyle): void {
+    if (style === "candles") {
+      (series as ISeriesApi<"Candlestick">).setData(bars.map(toCandle));
+    } else if (style === "line") {
+      (series as ISeriesApi<"Line">).setData(bars.map(toLine));
+    } else {
+      (series as ISeriesApi<"Area">).setData(bars.map(toLine));
+    }
+  }
+
+  function updatePriceSeries(series: PriceSeries, bar: Bar, style: ChartStyle): void {
+    if (style === "candles") {
+      (series as ISeriesApi<"Candlestick">).update(toCandle(bar));
+    } else if (style === "line") {
+      (series as ISeriesApi<"Line">).update(toLine(bar));
+    } else {
+      (series as ISeriesApi<"Area">).update(toLine(bar));
+    }
+  }
+
+  function createPriceSeries(): void {
+    if (!chart) return;
+    if (priceSeries) {
+      chart.removeSeries(priceSeries);
+      priceSeries = null;
+    }
+    if (chartStyle === "candles") {
+      priceSeries = chart.addCandlestickSeries({
+        upColor: "#3fb950",
+        downColor: "#f85149",
+        borderVisible: false,
+        wickUpColor: "#3fb950",
+        wickDownColor: "#f85149",
+      });
+    } else if (chartStyle === "line") {
+      priceSeries = chart.addLineSeries({
+        color: "#d4af37",
+        lineWidth: 2,
+        priceLineVisible: false,
+      });
+    } else {
+      priceSeries = chart.addAreaSeries({
+        lineColor: "#d4af37",
+        topColor: "rgba(212, 175, 55, 0.26)",
+        bottomColor: "rgba(212, 175, 55, 0.02)",
+        lineWidth: 2,
+        priceLineVisible: false,
+      });
+    }
+  }
+
+  function clearChartView(): void {
+    if (priceSeries) setPriceSeriesData(priceSeries, [], chartStyle);
+    volume?.setData([]);
+    lastBarTime.set(activeKey(), 0);
+    historyReady = "";
+  }
+
+  function applyHistory(key: string): void {
+    if (!priceSeries || !volume) return;
+    const bars = history.get(key) ?? [];
+    setPriceSeriesData(priceSeries, bars, chartStyle);
     volume.setData(bars.map(toVolume));
-    lastBarTime.set(symbol, bars.at(-1)?.time ?? 0);
-    historyReady = symbol;
+    lastBarTime.set(key, bars.at(-1)?.time ?? 0);
+    historyReady = key;
+    historyLoading = false;
     chart?.timeScale().fitContent();
 
-    const latest = klines.get(symbol);
+    const latest = klines.get(key);
     if (latest) updateChart(latest, true);
   }
 
-  async function loadHistory(symbol: string): Promise<void> {
-    if (history.has(symbol)) {
-      if (symbol === selected) applyHistory(symbol);
+  async function loadHistory(symbol: string, timeframe: Timeframe): Promise<void> {
+    const key = barKey(symbol, timeframe);
+    if (history.has(key)) {
+      if (key === activeKey()) applyHistory(key);
       return;
+    }
+
+    if (key === activeKey()) {
+      historyLoading = true;
+      chartError = null;
     }
 
     try {
       const response = await fetch(
-        `/api/history?symbol=${encodeURIComponent(symbol)}&interval=${INTERVAL}&limit=500`,
+        `/api/history?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&limit=500`,
       );
       if (!response.ok) {
         const body = await response.text().catch(() => "");
         throw new Error(`history ${response.status}: ${body.slice(0, 120)}`);
       }
       const data = (await response.json()) as { bars: Bar[] };
-      history.set(symbol, data.bars);
-      if (symbol === selected) applyHistory(symbol);
+      history.set(key, data.bars);
+      if (key === activeKey()) applyHistory(key);
     } catch (error) {
-      chartError = error instanceof Error ? error.message : String(error);
+      if (key === activeKey()) {
+        chartError = error instanceof Error ? error.message : String(error);
+        historyLoading = false;
+      }
     }
   }
 
   function updateChart(kline: KlineEvent, force = false): void {
-    if (!candles || !volume) return;
-    if (!force && (kline.symbol !== selected || historyReady !== selected)) return;
+    if (!priceSeries || !volume) return;
+    const key = barKey(kline.symbol, kline.interval);
+    if (!force && (key !== activeKey() || historyReady !== key)) return;
 
     const time = Math.floor(kline.openTime / 1_000);
-    const last = lastBarTime.get(kline.symbol) ?? 0;
+    const last = lastBarTime.get(key) ?? 0;
     if (time < last) return;
 
     const bar: Bar = {
@@ -270,22 +367,60 @@
       volume: kline.volume,
     };
 
-    candles.update(toCandle(bar));
+    updatePriceSeries(priceSeries, bar, chartStyle);
     volume.update(toVolume(bar));
-    lastBarTime.set(kline.symbol, time);
+    lastBarTime.set(key, time);
+
+    const bars = history.get(key);
+    if (bars) {
+      const tail = bars.at(-1);
+      if (!tail || time > tail.time) bars.push(bar);
+      else if (time === tail.time) bars[bars.length - 1] = bar;
+    }
     selectedBar = kline;
   }
 
   function selectSymbol(symbol: string): void {
     if (symbol === selected) return;
     selected = symbol;
-    selectedBar = klines.get(symbol) ?? null;
     selectedQuote = quotes.get(symbol) ?? null;
-    if (history.has(symbol)) {
-      applyHistory(symbol);
+    chartError = null;
+    const key = activeKey();
+    selectedBar = klines.get(key) ?? null;
+    if (history.has(key)) {
+      applyHistory(key);
     } else {
-      chartError = null;
-      void loadHistory(symbol);
+      clearChartView();
+      void loadHistory(symbol, interval);
+    }
+  }
+
+  function selectTimeframe(next: Timeframe): void {
+    if (next === interval) return;
+    interval = next;
+    chartError = null;
+    const key = activeKey();
+    selectedBar = klines.get(key) ?? null;
+    if (history.has(key)) {
+      applyHistory(key);
+    } else {
+      clearChartView();
+      void loadHistory(selected, interval);
+    }
+    // A new interval needs new kline subscriptions, so the one SSE session is
+    // replaced; switching the pair keeps the existing session.
+    void subscribeSession(interval, 0, true);
+  }
+
+  function selectChartStyle(style: ChartStyle): void {
+    if (style === chartStyle) return;
+    chartStyle = style;
+    createPriceSeries();
+    const key = activeKey();
+    if (history.has(key)) {
+      applyHistory(key);
+    } else if (priceSeries) {
+      setPriceSeriesData(priceSeries, [], chartStyle);
     }
   }
 
@@ -304,7 +439,7 @@
     if (event.topic === "kline") {
       const kline = data as KlineEvent;
       counters.kline += 1;
-      klines.set(kline.symbol, kline);
+      klines.set(barKey(kline.symbol, kline.interval), kline);
       updateChart(kline);
       pushLog(
         "kline",
@@ -362,20 +497,30 @@
     }
   }
 
-  async function connect(attempt = 0): Promise<void> {
-    if (!client) return;
-
+  function buildSubscriptions(timeframe: Timeframe): Subscription[] {
     const subscriptions: Subscription[] = [];
     for (const symbol of SYMBOLS) {
       subscriptions.push({ topic: "quote", params: { symbol } });
       subscriptions.push({
         topic: "kline",
-        params: { symbol, interval: INTERVAL },
+        params: { symbol, interval: timeframe },
       });
     }
+    return subscriptions;
+  }
+
+  async function subscribeSession(
+    timeframe: Timeframe,
+    attempt = 0,
+    replace = false,
+  ): Promise<void> {
+    if (!client) return;
+    const token = ++subscribeToken;
+    if (replace) client.close();
 
     try {
-      const info = await client.subscribe(subscriptions);
+      const info = await client.subscribe(buildSubscriptions(timeframe));
+      if (token !== subscribeToken || disposed) return;
       stats = {
         ...stats,
         subscriptions: info.subscriptions.length,
@@ -383,10 +528,13 @@
       };
       chartError = null;
     } catch (error) {
-      if (!disposed && attempt < 8) {
+      if (token !== subscribeToken || disposed) return;
+      if (attempt < 8) {
         connection = "reconnecting";
         setTimeout(() => {
-          if (!disposed) void connect(attempt + 1);
+          if (!disposed && token === subscribeToken) {
+            void subscribeSession(timeframe, attempt + 1);
+          }
         }, 1_500);
       } else {
         connection = "offline";
@@ -417,13 +565,7 @@
       autoSize: true,
     });
 
-    candles = chart.addCandlestickSeries({
-      upColor: "#3fb950",
-      downColor: "#f85149",
-      borderVisible: false,
-      wickUpColor: "#3fb950",
-      wickDownColor: "#f85149",
-    });
+    createPriceSeries();
 
     volume = chart.addHistogramSeries({
       priceFormat: { type: "volume" },
@@ -452,8 +594,8 @@
     });
     subscriptionClient.onAny(handleEvent);
 
-    void connect();
-    void loadHistory(selected);
+    void subscribeSession(interval);
+    void loadHistory(selected, interval);
     void pollStatus();
 
     const uiTimer = setInterval(flushUi, 120);
@@ -474,7 +616,7 @@
       subscriptionClient.close();
       chart?.remove();
       chart = null;
-      candles = null;
+      priceSeries = null;
       volume = null;
     };
   });
@@ -501,9 +643,10 @@
           Два живых экрана.
         </h1>
         <p class="lede">
-          Свечной график и панель котировок обновляются из одной SSE-сессии.
-          Внутри — 12 логических подписок: kline и quote по шести парам. Клик
-          по строке меняет график, но не открывает новое соединение.
+          График и панель котировок обновляются из одной SSE-сессии. Внутри —
+          12 логических подписок: kline и quote по шести парам. Клик по строке
+          меняет график без нового соединения, а смена таймфрейма заменяет
+          сессию под новый набор kline-подписок.
         </p>
       </div>
 
@@ -536,7 +679,7 @@
       <span class="flow-node flow-node-accent">1 SSE session</span>
       <span class="flow-arrow" aria-hidden="true">→</span>
       <span class="flow-chips">
-        <span class="chip chip-kline">kline ×6</span>
+        <span class="chip chip-kline">kline ×6 · {interval}</span>
         <span class="chip chip-quote">quote ×6</span>
       </span>
     </div>
@@ -546,7 +689,7 @@
         <div class="card-head">
           <div>
             <strong id="chart-title">{selectedLabel}</strong>
-            <span class="muted"> · {INTERVAL} · Binance {stats.market}</span>
+            <span class="muted"> · {interval} · Binance {stats.market}</span>
           </div>
           <div class="last">
             <span class="last-value">
@@ -558,7 +701,40 @@
           </div>
         </div>
 
+        <div class="chart-controls">
+          <div class="seg" role="group" aria-label="Timeframe">
+            {#each TIMEFRAMES as timeframe (timeframe)}
+              <button
+                type="button"
+                class:active={timeframe === interval}
+                aria-pressed={timeframe === interval}
+                onclick={() => selectTimeframe(timeframe)}
+              >
+                {timeframe}
+              </button>
+            {/each}
+          </div>
+          <div class="seg" role="group" aria-label="Chart type">
+            {#each CHART_STYLES as style (style.id)}
+              <button
+                type="button"
+                class:active={style.id === chartStyle}
+                aria-pressed={style.id === chartStyle}
+                onclick={() => selectChartStyle(style.id)}
+              >
+                {style.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
         <div class="chart" bind:this={chartEl}></div>
+
+        {#if historyLoading}
+          <p class="muted chart-loading" role="status">
+            Loading {selectedLabel} · {interval} history…
+          </p>
+        {/if}
 
         {#if chartError}
           <p class="error" role="status">{chartError}</p>
@@ -922,12 +1098,59 @@
     text-transform: uppercase;
   }
 
+  .chart-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .seg {
+    display: inline-flex;
+    overflow: hidden;
+    border: 1px solid var(--rtk-border);
+    border-radius: 6px;
+    background: var(--rtk-panel-2);
+  }
+
+  .seg button {
+    appearance: none;
+    border: 0;
+    border-right: 1px solid var(--rtk-border);
+    background: transparent;
+    color: var(--rtk-muted);
+    padding: 5px 9px;
+    font-family: var(--rtk-mono);
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+
+  .seg button:last-child {
+    border-right: 0;
+  }
+
+  .seg button:hover {
+    color: var(--rtk-text);
+  }
+
+  .seg button.active {
+    background: rgba(212, 175, 55, 0.14);
+    color: var(--rtk-accent);
+  }
+
   .chart {
     flex: 1;
     min-height: 360px;
     border: 1px solid var(--rtk-border);
     border-radius: var(--rtk-radius-sm);
     overflow: hidden;
+  }
+
+  .chart-loading {
+    margin: 0;
   }
 
   .chart-foot {
