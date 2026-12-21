@@ -1,13 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
-    createChart,
-    CrosshairMode,
-    type IChartApi,
-    type ISeriesApi,
-    type UTCTimestamp,
-  } from "lightweight-charts";
-  import {
     SubscriptionsClient,
     type ClientEnvelope,
     type Subscription,
@@ -20,15 +13,11 @@
     formatTime,
     type Column,
   } from "@rtkit/terminal-kit";
-
-  type Bar = {
-    time: number;
-    open: number;
-    high: number;
-    low: number;
-    close: number;
-    volume: number;
-  };
+  import {
+    PriceChart,
+    type ChartBar,
+    type ChartStyle,
+  } from "@rtkit/terminal-kit/chart";
 
   type KlineEvent = {
     type: "kline";
@@ -84,8 +73,6 @@
   };
 
   type Timeframe = (typeof TIMEFRAMES)[number];
-  type ChartStyle = "candles" | "line" | "area";
-  type PriceSeries = ISeriesApi<"Candlestick"> | ISeriesApi<"Line"> | ISeriesApi<"Area">;
 
   const SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
   const TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"] as const;
@@ -118,16 +105,13 @@
   let chartError = $state<string | null>(null);
   let selectedBar = $state<KlineEvent | null>(null);
   let selectedQuote = $state<QuoteEvent | null>(null);
-  let chartEl = $state<HTMLDivElement | null>(null);
-
-  let chart: IChartApi | null = null;
-  let priceSeries: PriceSeries | null = null;
-  let volume: ISeriesApi<"Histogram"> | null = null;
+  let chartBars = $state<ChartBar[]>([]);
+  let chartRef: { update(bar: ChartBar): void } | undefined = $state();
   let client: SubscriptionsClient | null = null;
 
   const quotes = new Map<string, QuoteEvent>();
   const klines = new Map<string, KlineEvent>();
-  const history = new Map<string, Bar[]>();
+  const history = new Map<string, ChartBar[]>();
   const lastBarTime = new Map<string, number>();
   let historyReady = "";
   let subscribeToken = 0;
@@ -218,101 +202,18 @@
     },
   ];
 
-  function toCandle(bar: Bar) {
-    return {
-      time: bar.time as UTCTimestamp,
-      open: bar.open,
-      high: bar.high,
-      low: bar.low,
-      close: bar.close,
-    };
-  }
-
-  function toLine(bar: Bar) {
-    return {
-      time: bar.time as UTCTimestamp,
-      value: bar.close,
-    };
-  }
-
-  function toVolume(bar: Bar) {
-    return {
-      time: bar.time as UTCTimestamp,
-      value: bar.volume,
-      color:
-        bar.close >= bar.open
-          ? "rgba(63, 185, 80, 0.32)"
-          : "rgba(248, 81, 73, 0.32)",
-    };
-  }
-
-  function setPriceSeriesData(series: PriceSeries, bars: Bar[], style: ChartStyle): void {
-    if (style === "candles") {
-      (series as ISeriesApi<"Candlestick">).setData(bars.map(toCandle));
-    } else if (style === "line") {
-      (series as ISeriesApi<"Line">).setData(bars.map(toLine));
-    } else {
-      (series as ISeriesApi<"Area">).setData(bars.map(toLine));
-    }
-  }
-
-  function updatePriceSeries(series: PriceSeries, bar: Bar, style: ChartStyle): void {
-    if (style === "candles") {
-      (series as ISeriesApi<"Candlestick">).update(toCandle(bar));
-    } else if (style === "line") {
-      (series as ISeriesApi<"Line">).update(toLine(bar));
-    } else {
-      (series as ISeriesApi<"Area">).update(toLine(bar));
-    }
-  }
-
-  function createPriceSeries(): void {
-    if (!chart) return;
-    if (priceSeries) {
-      chart.removeSeries(priceSeries);
-      priceSeries = null;
-    }
-    if (chartStyle === "candles") {
-      priceSeries = chart.addCandlestickSeries({
-        upColor: "#3fb950",
-        downColor: "#f85149",
-        borderVisible: false,
-        wickUpColor: "#3fb950",
-        wickDownColor: "#f85149",
-      });
-    } else if (chartStyle === "line") {
-      priceSeries = chart.addLineSeries({
-        color: "#d4af37",
-        lineWidth: 2,
-        priceLineVisible: false,
-      });
-    } else {
-      priceSeries = chart.addAreaSeries({
-        lineColor: "#d4af37",
-        topColor: "rgba(212, 175, 55, 0.26)",
-        bottomColor: "rgba(212, 175, 55, 0.02)",
-        lineWidth: 2,
-        priceLineVisible: false,
-      });
-    }
-  }
-
   function clearChartView(): void {
-    if (priceSeries) setPriceSeriesData(priceSeries, [], chartStyle);
-    volume?.setData([]);
+    chartBars = [];
     lastBarTime.set(activeKey(), 0);
     historyReady = "";
   }
 
   function applyHistory(key: string): void {
-    if (!priceSeries || !volume) return;
     const bars = history.get(key) ?? [];
-    setPriceSeriesData(priceSeries, bars, chartStyle);
-    volume.setData(bars.map(toVolume));
+    chartBars = bars.slice();
     lastBarTime.set(key, bars.at(-1)?.time ?? 0);
     historyReady = key;
     historyLoading = false;
-    chart?.timeScale().fitContent();
 
     const latest = klines.get(key);
     if (latest) updateChart(latest, true);
@@ -338,7 +239,7 @@
         const body = await response.text().catch(() => "");
         throw new Error(`history ${response.status}: ${body.slice(0, 120)}`);
       }
-      const data = (await response.json()) as { bars: Bar[] };
+      const data = (await response.json()) as { bars: ChartBar[] };
       history.set(key, data.bars);
       if (key === activeKey()) applyHistory(key);
     } catch (error) {
@@ -350,7 +251,6 @@
   }
 
   function updateChart(kline: KlineEvent, force = false): void {
-    if (!priceSeries || !volume) return;
     const key = barKey(kline.symbol, kline.interval);
     if (!force && (key !== activeKey() || historyReady !== key)) return;
 
@@ -358,7 +258,7 @@
     const last = lastBarTime.get(key) ?? 0;
     if (time < last) return;
 
-    const bar: Bar = {
+    const bar: ChartBar = {
       time,
       open: kline.open,
       high: kline.high,
@@ -367,8 +267,7 @@
       volume: kline.volume,
     };
 
-    updatePriceSeries(priceSeries, bar, chartStyle);
-    volume.update(toVolume(bar));
+    chartRef?.update(bar);
     lastBarTime.set(key, time);
 
     const bars = history.get(key);
@@ -415,12 +314,11 @@
   function selectChartStyle(style: ChartStyle): void {
     if (style === chartStyle) return;
     chartStyle = style;
-    createPriceSeries();
     const key = activeKey();
     if (history.has(key)) {
-      applyHistory(key);
-    } else if (priceSeries) {
-      setPriceSeriesData(priceSeries, [], chartStyle);
+      // A fresh array reference tells PriceChart to redraw the full dataset
+      // with the new series type; live ticks are applied imperatively.
+      chartBars = (history.get(key) ?? []).slice();
     }
   }
 
@@ -544,39 +442,6 @@
   }
 
   onMount(() => {
-    if (!chartEl) return;
-
-    chart = createChart(chartEl, {
-      layout: {
-        background: { color: "transparent" },
-        textColor: "#8b95a3",
-      },
-      grid: {
-        vertLines: { color: "#1a212a" },
-        horzLines: { color: "#1a212a" },
-      },
-      rightPriceScale: { borderColor: "#232b35" },
-      timeScale: {
-        borderColor: "#232b35",
-        timeVisible: true,
-        secondsVisible: false,
-      },
-      crosshair: { mode: CrosshairMode.Normal },
-      autoSize: true,
-    });
-
-    createPriceSeries();
-
-    volume = chart.addHistogramSeries({
-      priceFormat: { type: "volume" },
-      priceScaleId: "",
-    });
-    volume.priceScale().applyOptions({
-      scaleMargins: { top: 0.82, bottom: 0 },
-    });
-
-    chart.timeScale().applyOptions({ rightOffset: 4, barSpacing: 7 });
-
     const subscriptionClient = new SubscriptionsClient({
       url: "/rt",
       reconnect: true,
@@ -614,10 +479,6 @@
       clearInterval(clockTimer);
       clearInterval(statusTimer);
       subscriptionClient.close();
-      chart?.remove();
-      chart = null;
-      priceSeries = null;
-      volume = null;
     };
   });
 </script>
@@ -728,7 +589,14 @@
           </div>
         </div>
 
-        <div class="chart" bind:this={chartEl}></div>
+        <div class="chart">
+          <PriceChart
+            bind:this={chartRef}
+            bars={chartBars}
+            style={chartStyle}
+            label={`${selectedLabel} ${interval} price chart`}
+          />
+        </div>
 
         {#if historyLoading}
           <p class="muted chart-loading" role="status">

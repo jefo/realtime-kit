@@ -8,6 +8,7 @@ export default defineConfig({
   plugins: [svelte()],
   resolve: {
     alias: {
+      "@rtkit/terminal-kit/chart": source("../../packages/terminal-kit/src/lib/chart.ts"),
       "@rtkit/terminal-kit": source("../../packages/terminal-kit/src/lib/index.ts"),
       "@rtkit/subscriptions": source("../../packages/rt-subscriptions/src/index.ts"),
     },

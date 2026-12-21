@@ -3,18 +3,20 @@
 > Part of [Realtime Kit](https://github.com/jefo/realtime-kit) — small, tested
 > building blocks for real-time market terminals.
 
-**The UI layer of a trading terminal, without a charting library or a CSS
-framework.**
+**The UI layer of a trading terminal, without a CSS framework.**
 
 ![Terminal demo](https://raw.githubusercontent.com/jefo/realtime-kit/main/docs/screenshot-terminal.png)
 
-Six Svelte 5 components and a set of pure primitives for the screens that are
-expensive to get right: dense tables, an order book, sparklines, metrics and a
-connection state. Dark and light themes, compact and comfortable density. Svelte
-is a peer dependency; there are no other runtime dependencies.
+Seven Svelte 5 components and a set of pure primitives for the screens that are
+expensive to get right: dense tables, an order book, sparklines, metrics, a
+connection state and an optional price chart. Dark and light themes, compact and
+comfortable density. Svelte is a peer dependency; the six core components have
+no other runtime dependencies.
 
 - **No CSS framework.** Plain CSS with tokens you can override.
-- **No charting library.** `Sparkline` is SVG; bring your own candlestick chart.
+- **Charts are optional.** `Sparkline` is SVG; `PriceChart` from
+  `@rtkit/terminal-kit/chart` wraps Apache-2.0 `lightweight-charts`, which is an
+  optional peer dependency.
 - **SSR-friendly.** No `window` at module scope. SSR rendering is not yet covered
   by tests.
 - **Semantic markup.** Native table for the order book, `aria-sort`, keyboard row
@@ -32,7 +34,8 @@ cd realtime-kit
 bun install
 ```
 
-`@rtkit/terminal-kit` requires `svelte@5` as a peer dependency. For a local
+`@rtkit/terminal-kit` requires `svelte@5` as a peer dependency. The optional
+`@rtkit/terminal-kit/chart` entry also needs `lightweight-charts@^4`. For a local
 consumer, run `bun link` from `packages/terminal-kit`.
 
 ## Quick start
@@ -79,6 +82,7 @@ consumer, run `bun link` from `packages/terminal-kit`.
 | `Sparkline` | SVG line/area, fixed height, responsive width |
 | `Metric` | label, value, signed delta, trend color |
 | `ConnectionBadge` | live / connecting / reconnecting / offline, latency |
+| `PriceChart` (`./chart`) | candles / line / area, volume, live `update(bar)` |
 
 ### DataTable
 
@@ -105,6 +109,29 @@ consumer, run `bun link` from `packages/terminal-kit`.
 - Accepts a plain `number[]`; fixed `height`, responsive width.
 - `min`/`max` can pin the scale; otherwise it auto-scales.
 - Flat series and missing data render a dashed baseline instead of NaN paths.
+
+### PriceChart
+
+```svelte
+<script lang="ts">
+  import { PriceChart, type ChartBar } from "@rtkit/terminal-kit/chart";
+
+  let bars: ChartBar[] = history;
+  let chart: { update(bar: ChartBar): void } | undefined;
+</script>
+
+<PriceChart bind:this={chart} {bars} style="candles" label="BTC / USDT 1h" />
+```
+
+- `bars` are OHLCV bars with `time` in **seconds**; assign a fresh array to
+  replace the dataset (symbol / timeframe switch) and call `chart.update(bar)`
+  for live ticks.
+- `style` switches between `candles`, `line` and `area`; `showVolume` toggles
+  the histogram (on by default).
+- Colors come from `--rtk-up`, `--rtk-down`, `--rtk-accent`, `--rtk-muted` and
+  `--rtk-border`, so it follows `ThemeProvider`.
+- The component owns resize handling (`autoSize`) and removes the chart on
+  destroy.
 
 ## Theming
 
@@ -159,7 +186,7 @@ table, theme toggle. No exchange keys, no network.
 
 ```bash
 bun test          # 30 unit tests: formatters, sorting, order book math
-bun run test:ui   # 14 component tests (Vitest + Testing Library + jsdom)
+bun run test:ui   # 17 component tests (Vitest + Testing Library + jsdom)
 bun run check     # svelte-check: components and types
 bun run build     # svelte-package: dist + .d.ts
 ```
@@ -168,7 +195,8 @@ bun run build     # svelte-package: dist + .d.ts
 
 - `DataTable` does not virtualize; use `manualSort` and pagination for large
   datasets.
-- No candlestick chart; `Sparkline` is intentionally minimal.
+- `PriceChart` is a thin `lightweight-charts` wrapper: no drawing tools,
+  indicators or multi-pane layouts yet.
 - SSR is not covered by tests yet.
 - Accessibility is semantic but still being audited (ARIA, contrast, focus).
 
@@ -177,7 +205,7 @@ bun run build     # svelte-package: dist + .d.ts
 - Virtualized `DataTable` for 10k+ rows.
 - Canvas `DepthChart` and liquidation heatmap.
 - Trades tape with aggregation.
-- Timeframe switcher and chart shell (bring `lightweight-charts`).
+- Chart crosshair legend and drawing primitives.
 - Storybook-style playground.
 
 ## License

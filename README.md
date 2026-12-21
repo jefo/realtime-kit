@@ -5,7 +5,7 @@
 
 Small, tested building blocks for real-time market terminals: normalized
 exchange ingest, multiplexed SSE sessions, a UDF datafeed, and Svelte UI
-primitives. Framework-agnostic where it matters, no vendor charting library.
+primitives. Framework-agnostic where it matters, no proprietary charting library.
 
 ![Realtime Kit terminal](docs/screenshot-terminal.png)
 
@@ -31,7 +31,7 @@ bun run test:ui
 | [`@rtkit/market-ingest`](packages/market-ingest) | Normalizes exchange events (`quote`, `kline`, `funding`, `liquidation`), reference-counts upstream subscriptions, caches the latest value. Binance connector included. |
 | [`@rtkit/subscriptions`](packages/rt-subscriptions) | One SSE stream per session, deterministic subscription keys, bounded queues, first/last subscriber lifecycle hooks, typed client with reconnect. |
 | [`@rtkit/udf-datafeed`](packages/udf-datafeed) | UDF server for TradingView-compatible charts: `config`, `symbols`, `history`, `time`, `search`, `quotes`. Bring your own `DataProvider`. |
-| [`@rtkit/terminal-kit`](packages/terminal-kit) | Svelte 5 components for dense terminals: table, order book, sparkline, metric, connection badge, theme tokens. |
+| [`@rtkit/terminal-kit`](packages/terminal-kit) | Svelte 5 components for dense terminals: table, order book, sparkline, metric, connection badge, theme tokens, plus an optional `PriceChart` on Apache-2.0 `lightweight-charts`. |
 
 Each package is independently usable. There are no runtime dependencies between
 them.
@@ -46,7 +46,8 @@ packages encode the parts that are hard to get right:
 - bounded queues with an explicit overflow policy;
 - upstream lifecycle tied to subscriber count;
 - a datafeed contract for charts without a vendor library;
-- UI primitives that do not pull in a CSS framework or a charting library.
+- UI primitives that do not pull in a CSS framework; the optional chart entry
+  uses Apache-2.0 `lightweight-charts`.
 
 ## Demos
 
@@ -124,7 +125,8 @@ This is not a replacement for the tools below; it is a different layer.
 - **better-sse / eventsource** provide SSE plumbing. `@rtkit/subscriptions` adds
   sessions, refcounting, bounded queues and lifecycle hooks.
 - **lightweight-charts / TradingView** render charts. `@rtkit/udf-datafeed` is a
-  datafeed for UDF-compatible charts; pair it with the chart library you prefer.
+  datafeed for UDF-compatible charts, and `@rtkit/terminal-kit/chart` wraps
+  `lightweight-charts` when you want a ready-made Svelte price panel.
 - **terminal-kit** (the npm package by cronvel) is a terminal-emulator UI
   library, unrelated to this project. The final project name will avoid that
   collision.
@@ -141,7 +143,8 @@ Honest list for a 0.1:
   capabilities.
 - `DataTable` does not virtualize; it is suitable for hundreds, not tens of
   thousands of rows without a controlled/manual mode.
-- No candlestick chart component; `Sparkline` is the only chart primitive.
+- `PriceChart` is a thin `lightweight-charts` wrapper: candles, line, area and
+  volume, without drawing tools or indicators.
 - SSR is not covered by tests yet.
 - The API may change in 0.x.
 

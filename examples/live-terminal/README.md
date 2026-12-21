@@ -3,8 +3,9 @@
 A live Svelte demo that proves one thing: **one SSE session can drive two
 independent panels**.
 
-- Price chart: `lightweight-charts` on Binance klines, with six timeframes
-  (`1m`, `5m`, `15m`, `1h`, `4h`, `1d`) and three views (candles, line, area).
+- Price chart: `PriceChart` from `@rtkit/terminal-kit/chart` (Apache-2.0
+  `lightweight-charts`) on Binance klines, with six timeframes (`1m`, `5m`,
+  `15m`, `1h`, `4h`, `1d`) and three views (candles, line, area).
 - Quotes panel: bid / ask / spread for six symbols.
 - Stream log: both `kline` and `quote` events from the same session.
 - Proof strip: one session, 12 logical subscriptions, one upstream WebSocket.

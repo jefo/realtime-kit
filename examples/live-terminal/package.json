@@ -8,8 +8,7 @@
   },
   "dependencies": {
     "@rtkit/subscriptions": "workspace:*",
-    "@rtkit/terminal-kit": "workspace:*",
-    "lightweight-charts": "4.2.0"
+    "@rtkit/terminal-kit": "workspace:*"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
