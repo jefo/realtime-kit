@@ -129,7 +129,10 @@ tools load the numbers from the funding, liquidation and open-interest regime
 endpoints above, so the model composes the view but never writes market values.
 The regime map aggregates open interest across Binance, Bybit, OKX and — once its
 own samples reach back far enough — Hyperliquid, and sorts every asset into one of
-four quadrants: new longs, short squeeze, new shorts, long flush. It uses
+four quadrants: new longs, short squeeze, new shorts, long flush. A finished
+answer can also be shared as a **live link**: `/d/:id` re-renders the saved OpenUI
+Lang program on fresh data and lets the visitor fork it with their own question.
+It uses
 `@openuidev/svelte-lang` in the browser and `@openuidev/lang-core` on the server
 for the prompt generated from the same component contracts.
 

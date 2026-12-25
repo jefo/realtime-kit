@@ -12,3 +12,4 @@ dist
 /docs/launch-post.md
 
 .svelte-kit
+/examples/openui-terminal/data/

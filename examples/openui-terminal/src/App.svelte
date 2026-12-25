@@ -3,8 +3,10 @@
   import { ThemeProvider } from "@rtkit/terminal-kit";
   import type { OpenUIError } from "@openuidev/svelte-lang";
   import TurnView from "./lib/TurnView.svelte";
-  import type { AskMessage, Turn } from "./lib/types";
+  import type { AskMessage, SharedScreen, ShareState, Turn } from "./lib/types";
   import "./app.css";
+
+  const SHARE_ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
 
   const SUGGESTIONS = [
     {
@@ -37,17 +39,165 @@
   let turns = $state<Turn[]>([]);
   let input = $state("");
   let busy = $state(false);
-  let meta = $state<{ model: string; llm: boolean } | null>(null);
+  let meta = $state<{ model: string; llm: boolean; thinking?: string } | null>(null);
   let turnSeq = 0;
+
+  /** "shared" is the public `/d/:id` view; "terminal" is the ask/fork experience. */
+  let mode = $state<"terminal" | "shared">("terminal");
+  let sharedStatus = $state<"loading" | "ready" | "missing" | "error">("loading");
+  let sharedRecord = $state<SharedScreen | null>(null);
+  let sharedTurn = $state<Turn | null>(null);
+  let sharedError = $state<string | null>(null);
+  let forking = $state(false);
+
+  /** Set when the terminal was opened from a shared screen (`/?fork=id`). */
+  let activeForkId = $state<string | null>(null);
+  let shareStates = $state<Record<number, ShareState>>({});
 
   onMount(() => {
     fetch("/api/meta")
       .then((response) => (response.ok ? response.json() : null))
-      .then((data: { model: string; llm: boolean } | null) => {
+      .then((data: { model: string; llm: boolean; thinking?: string } | null) => {
         if (data) meta = data;
       })
       .catch(() => undefined);
+
+    const pathMatch = window.location.pathname.match(/^\/d\/([^/]+)\/?$/);
+    if (pathMatch) {
+      mode = "shared";
+      const id = decodeURIComponent(pathMatch[1]);
+      if (SHARE_ID_RE.test(id)) void loadSharedScreen(id);
+      else sharedStatus = "missing";
+      return;
+    }
+
+    const forkId = new URLSearchParams(window.location.search).get("fork");
+    if (forkId && SHARE_ID_RE.test(forkId)) void loadFork(forkId);
   });
+
+  function sharedTurnFrom(record: SharedScreen): Turn {
+    return {
+      id: ++turnSeq,
+      question: record.question,
+      program: record.program,
+      streaming: false,
+      startedAt: performance.now(),
+      firstTokenAt: null,
+      finishedAt: null,
+      errors: [],
+      failure: null,
+      model: null,
+      shared: true,
+    };
+  }
+
+  async function loadSharedScreen(id: string) {
+    sharedStatus = "loading";
+    sharedError = null;
+    try {
+      const response = await fetch(`/api/shares/${encodeURIComponent(id)}`);
+      if (response.status === 404) {
+        sharedStatus = "missing";
+        return;
+      }
+      if (!response.ok) throw new Error(`Request failed (${response.status})`);
+      const record = (await response.json()) as SharedScreen;
+      sharedRecord = record;
+      sharedTurn = sharedTurnFrom(record);
+      sharedStatus = "ready";
+    } catch (error) {
+      sharedError = error instanceof Error ? error.message : String(error);
+      sharedStatus = "error";
+    }
+  }
+
+  async function loadFork(id: string) {
+    try {
+      const response = await fetch(`/api/shares/${encodeURIComponent(id)}`);
+      if (!response.ok) return;
+      const record = (await response.json()) as SharedScreen;
+      activeForkId = record.id;
+      turns = [sharedTurnFrom(record)];
+      await tick();
+      document.querySelector<HTMLInputElement>(".ask-input")?.focus();
+    } catch {
+      // The normal terminal still works without the fork context.
+    }
+  }
+
+  function recordShareEvent(event: "cta_click" | "fork_started", shareId: string) {
+    void fetch("/api/events", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event, shareId }),
+      keepalive: true,
+    }).catch(() => undefined);
+  }
+
+  function handleSharedErrors(errors: OpenUIError[]) {
+    if (sharedTurn) sharedTurn.errors = errors;
+  }
+
+  async function forkSharedScreen() {
+    const record = sharedRecord;
+    if (!record || forking) return;
+    forking = true;
+    recordShareEvent("cta_click", record.id);
+    window.location.href = `/?fork=${encodeURIComponent(record.id)}`;
+  }
+
+  function goToTerminal() {
+    window.location.href = "/";
+  }
+
+  async function copyText(text: string): Promise<boolean> {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function setShareState(turnId: number, state: ShareState) {
+    shareStates = { ...shareStates, [turnId]: state };
+  }
+
+  async function shareTurn(index: number) {
+    const turn = turns[index];
+    if (!turn) return;
+    const current = shareStates[turn.id];
+    if (current?.status === "creating") return;
+    if (current?.status === "created" && current.url) {
+      const copied = await copyText(current.url);
+      setShareState(turn.id, { ...current, copied });
+      return;
+    }
+
+    setShareState(turn.id, { status: "creating" });
+    try {
+      const response = await fetch("/api/shares", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ question: turn.question, program: turn.program }),
+      });
+      const data = (await response.json().catch(() => null)) as
+        | { id?: string; url?: string; error?: string; details?: string[] }
+        | null;
+      if (!response.ok || !data?.id) {
+        const detail = data?.details?.length ? ` (${data.details.slice(0, 2).join("; ")})` : "";
+        throw new Error(`${data?.error ?? `Share failed (${response.status})`}${detail}`);
+      }
+      const url = `${window.location.origin}${data.url ?? `/d/${data.id}`}`;
+      const copied = await copyText(url);
+      setShareState(turn.id, { status: "created", url, copied });
+    } catch (error) {
+      setShareState(turn.id, {
+        status: "error",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 
   function buildHistory(upTo: number, nextQuestion: string): AskMessage[] {
     const messages: AskMessage[] = [];
@@ -65,6 +215,12 @@
     if (!question || busy) return;
 
     const history = buildHistory(turns.length, question);
+    const forkId = activeForkId;
+    if (forkId) {
+      activeForkId = null;
+      recordShareEvent("fork_started", forkId);
+      window.history.replaceState(null, "", "/");
+    }
     input = "";
 
     const id = ++turnSeq;
@@ -151,6 +307,9 @@
     if (busy) return;
     turns = [];
     input = "";
+    activeForkId = null;
+    shareStates = {};
+    if (window.location.search) window.history.replaceState(null, "", "/");
   }
 </script>
 
@@ -159,21 +318,75 @@
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark">RTK</span>
-        <span class="brand-name">Ask the terminal</span>
+        <span class="brand-name">{mode === "shared" ? "Shared screen" : "Ask the terminal"}</span>
       </div>
       <div class="topbar-right">
-        <span class="chip">OpenUI Lang</span>
-        {#if meta}
-          <span class="chip">{meta.model}</span>
-        {/if}
-        {#if turns.length > 0}
-          <button type="button" class="ghost" onclick={resetChat} disabled={busy}>New question</button>
+        {#if mode === "shared"}
+          <span class="chip">OpenUI Lang</span>
+          <span class="chip">live data</span>
+        {:else}
+          <span class="chip">OpenUI Lang</span>
+          {#if meta}
+            <span class="chip">{meta.model}</span>
+          {/if}
+          {#if turns.length > 0}
+            <button type="button" class="ghost" onclick={resetChat} disabled={busy}>New question</button>
+          {/if}
         {/if}
       </div>
     </header>
 
     <main class="stage">
-      {#if turns.length === 0}
+      {#if mode === "shared"}
+        <section class="shared-stage" aria-live="polite">
+          {#if sharedStatus === "loading"}
+            <p class="kicker">Shared live screen</p>
+            <h1 class="shared-title">Opening the shared screen…</h1>
+            <div class="shared-skeleton" aria-hidden="true"></div>
+          {:else if sharedStatus === "ready" && sharedRecord && sharedTurn}
+            <p class="kicker">Shared live screen</p>
+            <h1 class="shared-title">{sharedRecord.title}</h1>
+            <p class="shared-question"><span>Asked</span> {sharedRecord.question}</p>
+            <div class="shared-actions">
+              <button
+                type="button"
+                class="ask-button"
+                onclick={forkSharedScreen}
+                disabled={forking}
+              >
+                {forking ? "Opening the terminal…" : "Ask your own question →"}
+              </button>
+              <span class="shared-hint">
+                Rendered live from a saved OpenUI Lang program · fresh numbers on every visit
+              </span>
+            </div>
+            <div class="shared-screen">
+              <TurnView turn={sharedTurn} onErrors={handleSharedErrors} />
+            </div>
+          {:else if sharedStatus === "missing"}
+            <div class="shared-empty">
+              <p class="kicker">Shared live screen</p>
+              <h1 class="shared-title">This screen was not found.</h1>
+              <p class="shared-hint">
+                The link may be incomplete or the screen was removed. You can still ask the
+                terminal your own question.
+              </p>
+              <button type="button" class="ask-button" onclick={goToTerminal}>
+                Open the terminal →
+              </button>
+            </div>
+          {:else}
+            <div class="shared-empty">
+              <p class="kicker">Shared live screen</p>
+              <h1 class="shared-title">Could not load this screen.</h1>
+              <p class="shared-hint">{sharedError ?? "The request failed."}</p>
+              <button type="button" class="ask-button" onclick={goToTerminal}>
+                Open the terminal →
+              </button>
+            </div>
+          {/if}
+        </section>
+      {:else if turns.length === 0}
         <section class="hero">
           <p class="kicker">Realtime Kit × OpenUI</p>
           <h1>Ask in words.<br />Get a live terminal.</h1>
@@ -210,8 +423,11 @@
             <div class="proof-step">
               <span class="step-num">03</span>
               <div>
-                <h2>Hydrate</h2>
-                <p>Query() tools load live RTK data and refresh it while the view stays open.</p>
+                <h2>Share</h2>
+                <p>
+                  Every answer is a live link: the screen rerenders on fresh data and can be
+                  forked with your own question.
+                </p>
               </div>
             </div>
           </div>
@@ -221,14 +437,22 @@
           {#each turns as turn, i (turn.id)}
             <article class="turn" data-turn={turn.id}>
               <div class="question">
-                <span class="who">You</span>
+                <span class="who">{turn.shared ? "Shared" : "You"}</span>
                 <p>{turn.question}</p>
               </div>
               <div class="answer">
                 <div class="answer-head">
                   <span class="who answer-who">Terminal</span>
+                  {#if turn.shared && activeForkId}
+                    <span class="fork-hint">Fork context · the shared screen is sent with your question</span>
+                  {/if}
                 </div>
-                <TurnView {turn} onErrors={(errors) => handleErrors(i, errors)} />
+                <TurnView
+                  {turn}
+                  onErrors={(errors) => handleErrors(i, errors)}
+                  shareState={shareStates[turn.id]}
+                  onShare={() => shareTurn(i)}
+                />
               </div>
             </article>
           {/each}
@@ -236,39 +460,43 @@
       {/if}
     </main>
 
-    <div class="composer-wrap">
-      {#if turns.length > 0 && !busy}
-        <div class="follow-ups">
-          {#each SUGGESTIONS.slice(0, 3) as suggestion}
-            <button type="button" class="follow-up" onclick={() => ask(suggestion.question)}>
-              {suggestion.label}
-            </button>
-          {/each}
-        </div>
-      {/if}
-      <form class="composer" onsubmit={handleSubmit}>
-        <input
-          class="ask-input"
-          bind:value={input}
-          placeholder="Ask about funding, liquidations or venue spreads…"
-          aria-label="Question for the terminal"
-          autocomplete="off"
-          disabled={busy}
-        />
-        <button class="ask-button" type="submit" disabled={busy || !input.trim()}>
-          {busy ? "Composing…" : "Ask"}
-        </button>
-      </form>
-      <p class="fineprint">
-        {#if meta && !meta.llm}
-          <span class="warn">LLM_API_KEY is not set on the server — /api/ask will return 503.</span>
-        {:else if meta}
-          {meta.model} writes OpenUI Lang · numbers come from Realtime Kit
-        {:else}
-          The model composes the view; Realtime Kit supplies the numbers.
+    {#if mode === "terminal"}
+      <div class="composer-wrap">
+        {#if turns.length > 0 && !busy}
+          <div class="follow-ups">
+            {#each SUGGESTIONS.slice(0, 3) as suggestion}
+              <button type="button" class="follow-up" onclick={() => ask(suggestion.question)}>
+                {suggestion.label}
+              </button>
+            {/each}
+          </div>
         {/if}
-      </p>
-    </div>
+        <form class="composer" onsubmit={handleSubmit}>
+          <input
+            class="ask-input"
+            bind:value={input}
+            placeholder={activeForkId
+              ? "Ask your own follow-up — the shared screen stays as context…"
+              : "Ask about funding, liquidations or venue spreads…"}
+            aria-label="Question for the terminal"
+            autocomplete="off"
+            disabled={busy}
+          />
+          <button class="ask-button" type="submit" disabled={busy || !input.trim()}>
+            {busy ? "Composing…" : "Ask"}
+          </button>
+        </form>
+        <p class="fineprint">
+          {#if meta && !meta.llm}
+            <span class="warn">LLM_API_KEY is not set on the server — /api/ask will return 503.</span>
+          {:else if meta}
+            {meta.model} writes OpenUI Lang · numbers come from Realtime Kit
+          {:else}
+            The model composes the view; Realtime Kit supplies the numbers.
+          {/if}
+        </p>
+      </div>
+    {/if}
   </div>
 </ThemeProvider>
 
@@ -534,13 +762,117 @@
 
   .answer-head {
     display: flex;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
     align-items: center;
     padding-left: 2px;
   }
 
   .answer-who {
     color: var(--rtk-accent, #d4af37);
+  }
+
+  .fork-hint {
+    color: var(--rtk-faint, #7f8a99);
+    font-family: var(--rtk-mono, ui-monospace, SFMono-Regular, monospace);
+    font-size: 10px;
+    letter-spacing: 0.02em;
+  }
+
+  /* Shared screen (/d/:id) */
+  .shared-stage {
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 18px 0 48px;
+  }
+
+  .shared-stage .kicker {
+    margin-bottom: 12px;
+  }
+
+  .shared-title {
+    margin: 0;
+    color: var(--rtk-text, #e6e9ee);
+    font-size: clamp(26px, 4.2vw, 42px);
+    font-weight: 600;
+    letter-spacing: -0.035em;
+    line-height: 1.05;
+  }
+
+  .shared-question {
+    max-width: 74ch;
+    margin: 14px 0 0;
+    color: var(--rtk-text, #e6e9ee);
+    font-size: 14px;
+    line-height: 1.55;
+  }
+
+  .shared-question span {
+    margin-right: 8px;
+    color: var(--rtk-faint, #7f8a99);
+    font-family: var(--rtk-mono, ui-monospace, SFMono-Regular, monospace);
+    font-size: 9.5px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+
+  .shared-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    align-items: center;
+    margin: 20px 0 22px;
+  }
+
+  .shared-actions .ask-button {
+    padding: 10px 16px;
+    font-size: 13px;
+  }
+
+  .shared-hint {
+    color: var(--rtk-faint, #7f8a99);
+    font-family: var(--rtk-mono, ui-monospace, SFMono-Regular, monospace);
+    font-size: 10.5px;
+    line-height: 1.55;
+  }
+
+  .shared-screen {
+    min-width: 0;
+  }
+
+  .shared-empty {
+    padding: 48px 0 24px;
+  }
+
+  .shared-empty .shared-hint {
+    max-width: 60ch;
+    margin: 14px 0 22px;
+    font-family: inherit;
+    font-size: 13px;
+  }
+
+  .shared-skeleton {
+    height: 340px;
+    margin-top: 22px;
+    border: 1px solid var(--rtk-border, #232b35);
+    border-radius: 16px;
+    background: linear-gradient(
+      90deg,
+      var(--rtk-panel, #11161c) 25%,
+      var(--rtk-panel-2, #161c24) 37%,
+      var(--rtk-panel, #11161c) 63%
+    );
+    background-size: 400% 100%;
+    animation: shimmer 1.4s infinite linear;
+  }
+
+  @keyframes shimmer {
+    0% {
+      background-position: 100% 0;
+    }
+    100% {
+      background-position: -100% 0;
+    }
   }
 
   .composer-wrap {

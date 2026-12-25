@@ -14,6 +14,10 @@ with a working terminal view instead of prose. This example pairs
   layout and derived KPIs; the browser tool provider fetches live data from
   `/api/funding`, `/api/funding-matrix`, `/api/liquidations` and
   `/api/regime-map`. Queries refresh on an interval while the view stays open.
+- **Every clean answer is a live link.** Share saves the program and returns
+  `/d/:id`; a visitor sees the same screen re-rendered on fresh data and can
+  fork it with their own question. The funnel is measured:
+  `share_created → shared_view → cta_click → fork_started`.
 
 ![Short-squeeze radar: the regime map highlights the short-squeeze quadrant](docs/screenshot-regime.png)
 
@@ -119,6 +123,46 @@ curl 'http://localhost:8791/api/regime-map?window=1h'
 Collector env: `REGIME_UNIVERSE` (50), `REGIME_LIVE_MS` (30000),
 `REGIME_HISTORY_MS` (150000), `REGIME_UNIVERSE_REFRESH_MS` (600000).
 
+## Share & fork — the distribution slice
+
+![Shared live screen: the saved OpenUI Lang program re-rendered on fresh data with an ask-your-own CTA](docs/screenshot-shared.png)
+
+A finished answer has a **Share live screen** button. It posts `{ question,
+program }` to `POST /api/shares`, which validates the program against the same
+library schema the renderer uses (a clean root, no parse errors, no unresolved
+or orphaned statements) and stores it in SQLite (`SHARE_DB`, default
+`examples/openui-terminal/data/shares.db`). The reply is an unguessable id and a
+link `/d/:id`.
+
+- **Shared view (`/d/:id`)** — the server injects the screen title and a
+  question description into `<title>`, `description` and `og:`/`twitter:` meta
+  for link previews. The client fetches `GET /api/shares/:id` and renders the
+  saved program with the same `RendererRoot` and `toolProvider`: every `Query()`
+  runs again, so the recipient sees current numbers, not a screenshot. A
+  "Shared screen · live data · parsed clean" strip replaces generation timings.
+- **Fork (`Ask your own question →`)** — records `cta_click` and opens
+  `/?fork=id`. The shared screen appears as the first thread turn (`Shared`
+  label, composer focused with "ask your own follow-up"); the first question
+  sends the shared program as assistant history (`fork_started` is recorded and
+  the URL returns to `/`). The question is therefore answered in the context of
+  the shared view.
+- **Validation & limits** — question 1–600 chars, program 1–20 000 chars, body
+  ≤ 32 kB; stored programs are re-parsed, unknown ids return 404. Links are
+  view-only and unlisted: no auth, rate limiting, deletion or expiry yet.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/shares` | save a clean program; returns `{ id, url: "/d/:id", title }` |
+| `GET /api/shares/:id` | shared screen payload; records `shared_view` |
+| `GET /api/shares/:id/stats` | funnel counters for one screen |
+| `POST /api/events` | `cta_click` or `fork_started` for a share id (allow-listed) |
+| `GET /d/:id` | SPA shell with per-screen title / OG meta (404 when unknown) |
+
+```bash
+curl -sS http://localhost:8792/api/shares/<id>/stats
+# {"shareId":"…","title":"Short-squeeze radar","counts":{"share_created":1,"shared_view":2,"cta_click":1,"fork_started":1}}
+```
+
 ## Run
 
 ```bash
@@ -147,6 +191,7 @@ Server environment:
 | `LLM_MAX_TOKENS` | `4096` | output cap; only matters when thinking is enabled |
 | `RTK_URL` | `http://localhost:8791` | where `examples/live-server.ts` runs |
 | `PORT` | `8792` | OpenUI server port |
+| `SHARE_DB` | `examples/openui-terminal/data/shares.db` | SQLite file for shared screens and funnel events; created on start |
 
 ## Eval
 
@@ -213,6 +258,10 @@ prompt tuning.
   are arguments the model picks; tables sort in place. Live filters via
   `$variables` + `Query()` re-fetch are the natural next step and are supported
   by OpenUI Lang, but are deliberately left out of this example.
+- **Sharing is a live document, not a snapshot.** A shared link re-runs the
+  stored program against live data; numbers will differ from what the author
+  saw. Programs are validated on save, but there is no auth, moderation, rate
+  limiting, deletion or expiry yet — anyone with the link can view it.
 - **Peer version.** `@openuidev/svelte-lang@1.3.2` needs `svelte ^5.50.3`; this
   repo uses 5.59.1.
 
@@ -225,8 +274,10 @@ prompt tuning.
   tools and prompt from one set of contracts.
 - `src/lib/components/` — the eleven Svelte components.
 - `src/lib/tools.ts`, `src/lib/format.ts` — Query tools and value formatting.
-- `server.ts` — model streaming, RTK proxy, static serving.
+- `server.ts` — model streaming, share API + OG meta injection, RTK proxy,
+  static serving; `server/shares.ts` is the SQLite store for shared screens and
+  funnel events, `server/shares.test.ts` covers it.
 - `examples/regime/` (in `examples/`) — pure regime classification, collector
   and unit tests, used by `examples/live-server.ts`.
 - `scripts/eval.ts`, `tests/contracts.test.ts` — mini eval and contract tests.
-- `docs/` — screenshots.
+- `docs/` — screenshots: funding, liquidations, regime map, shared screen.

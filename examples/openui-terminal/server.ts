@@ -1,13 +1,22 @@
-import { systemPrompt } from "./src/lib/prompt";
+import { createParser } from "@openuidev/lang-core";
+import { fileURLToPath } from "node:url";
+import { libraryJsonSchema, systemPrompt } from "./src/lib/prompt";
+import { ShareStore, isShareId, type ClientShareEvent } from "./server/shares";
 
 /**
  * OpenUI terminal server:
  *   POST /api/ask                  — streams OpenUI Lang from the model (plain text)
  *   GET  /api/meta                 — model + configuration for the UI
+ *   POST /api/shares               — saves a clean OpenUI Lang screen, returns { id, url }
+ *   GET  /api/shares/:id           — shared screen payload (records shared_view)
+ *   GET  /api/shares/:id/stats     — funnel counters for one shared screen
+ *   POST /api/events               — cta_click / fork_started for a shared screen
+ *   GET  /d/:id                    — SPA shell with per-screen title / OG meta
  *   *    /api/*, /rt/*, /udf/*     — proxied to the Realtime Kit live server
  *   GET  *                         — built Vite demo from ./dist
  *
- * Env: LLM_API_KEY (or DEEPSEEK_API_KEY), LLM_MODEL, LLM_API_BASE, RTK_URL, PORT.
+ * Env: LLM_API_KEY (or DEEPSEEK_API_KEY), LLM_MODEL, LLM_API_BASE, LLM_THINKING,
+ *      RTK_URL, PORT, SHARE_DB.
  */
 
 const PORT = Number(process.env.PORT ?? 8792);
@@ -29,6 +38,22 @@ function thinkingField(): Record<string, unknown> {
   return LLM_THINKING === "disabled" || LLM_THINKING === "enabled"
     ? { thinking: { type: LLM_THINKING } }
     : {};
+}
+
+const SHARE_DB =
+  process.env.SHARE_DB ?? fileURLToPath(new URL("./data/shares.db", import.meta.url));
+const MAX_SHARE_QUESTION_CHARS = 600;
+const MAX_SHARE_PROGRAM_CHARS = 20_000;
+const shareStore = new ShareStore(SHARE_DB);
+const shareParser = createParser(libraryJsonSchema, "Dashboard");
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 type ChatRole = "user" | "assistant";
@@ -67,6 +92,156 @@ function parseMessages(body: unknown): ChatMessage[] | string {
   }
   if (messages[messages.length - 1]?.role !== "user") return "The last message must come from the user";
   return messages;
+}
+
+function truncate(value: string, max: number): string {
+  const single = value.replace(/\s+/g, " ").trim();
+  return single.length > max ? `${single.slice(0, Math.max(1, max - 1))}…` : single;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function replaceMeta(
+  html: string,
+  options: { title?: string; description?: string },
+): string {
+  let output = html;
+  if (options.title) {
+    const title = escapeHtml(options.title);
+    output = output.replace(/<title>[\s\S]*?<\/title>/, () => `<title>${title}</title>`);
+    output = output.replace(
+      /(<meta\s+property="og:title"\s+content=")[^"]*(")/,
+      (_match, before: string, after: string) => `${before}${title}${after}`,
+    );
+  }
+  if (options.description) {
+    const description = escapeHtml(options.description);
+    output = output.replace(
+      /(<meta\s+name="description"\s+content=")[^"]*(")/,
+      (_match, before: string, after: string) => `${before}${description}${after}`,
+    );
+    output = output.replace(
+      /(<meta\s+property="og:description"\s+content=")[^"]*(")/,
+      (_match, before: string, after: string) => `${before}${description}${after}`,
+    );
+  }
+  return output;
+}
+
+/** Stored programs must parse cleanly against the same library the browser renders. */
+function checkShareProgram(program: string): { ok: boolean; problems: string[] } {
+  const result = shareParser.parse(program);
+  const problems: string[] = [];
+  if (result.root === null) problems.push("the program has no Dashboard root");
+  if (result.meta.incomplete) problems.push("the program is incomplete");
+  for (const error of result.meta.errors) problems.push(`${error.code}: ${error.message}`);
+  for (const name of result.meta.unresolved) problems.push(`unresolved reference: ${name}`);
+  for (const name of result.meta.orphaned) problems.push(`unused statement: ${name}`);
+  return { ok: problems.length === 0, problems };
+}
+
+function extractShareTitle(program: string, fallback: string): string {
+  const match = program.match(/\bDashboard\(\s*("(?:[^"\\]|\\.)*")/);
+  if (match) {
+    try {
+      const title = JSON.parse(match[1]) as unknown;
+      if (typeof title === "string" && title.trim()) return truncate(title, 120);
+    } catch {
+      // fall through to the question
+    }
+  }
+  return truncate(fallback, 120);
+}
+
+async function readJsonBody(request: Request, maxChars: number): Promise<unknown> {
+  const text = await request.text();
+  if (text.length > maxChars) throw new HttpError(413, "Request body is too large");
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "Invalid JSON body");
+  }
+}
+
+async function createShare(request: Request): Promise<Response> {
+  const body = await readJsonBody(request, 32_000);
+  const input =
+    body && typeof body === "object"
+      ? (body as { question?: unknown; program?: unknown })
+      : null;
+  if (!input) return json({ error: "Expected a JSON object with question and program" }, 400);
+
+  const question = typeof input.question === "string" ? input.question.trim() : "";
+  const program = typeof input.program === "string" ? input.program.trim() : "";
+  if (!question || question.length > MAX_SHARE_QUESTION_CHARS) {
+    return json({ error: `question must be 1-${MAX_SHARE_QUESTION_CHARS} characters` }, 400);
+  }
+  if (!program || program.length > MAX_SHARE_PROGRAM_CHARS) {
+    return json({ error: `program must be 1-${MAX_SHARE_PROGRAM_CHARS} characters` }, 400);
+  }
+
+  const check = checkShareProgram(program);
+  if (!check.ok) {
+    return json(
+      {
+        error: "program is not a clean OpenUI Lang program built from this library",
+        details: check.problems.slice(0, 8),
+      },
+      400,
+    );
+  }
+
+  const title = extractShareTitle(program, question);
+  const record = shareStore.createShare({ question, program, title });
+  return json(
+    { id: record.id, url: `/d/${record.id}`, title: record.title, createdAt: record.createdAt },
+    201,
+  );
+}
+
+function shareResponse(id: string): Response {
+  const record = shareStore.getShare(id);
+  if (!record) return json({ error: "Shared screen not found" }, 404);
+  shareStore.recordView(id);
+  return json({
+    id: record.id,
+    question: record.question,
+    program: record.program,
+    title: record.title,
+    createdAt: record.createdAt,
+  });
+}
+
+function shareStatsResponse(id: string): Response {
+  const stats = shareStore.getStats(id);
+  if (!stats) return json({ error: "Shared screen not found" }, 404);
+  return json(stats);
+}
+
+async function recordShareEvent(request: Request): Promise<Response> {
+  const body = await readJsonBody(request, 2_000);
+  const input =
+    body && typeof body === "object"
+      ? (body as { event?: unknown; shareId?: unknown })
+      : {};
+  const event = input.event;
+  if (event !== "cta_click" && event !== "fork_started") {
+    return json({ error: "event must be cta_click or fork_started" }, 400);
+  }
+  if (!isShareId(input.shareId)) {
+    return json({ error: "shareId is invalid" }, 400);
+  }
+  if (!shareStore.recordEvent(input.shareId, event as ClientShareEvent)) {
+    return json({ error: "Shared screen not found" }, 404);
+  }
+  return json({ ok: true });
 }
 
 /** Pull the text delta out of one OpenAI-compatible SSE line. */
@@ -245,6 +420,23 @@ function safeRelative(pathname: string): string | null {
   }
 }
 
+async function indexHtmlResponse(
+  options: { title?: string; description?: string; status?: number } = {},
+): Promise<Response> {
+  const index = Bun.file(new URL("index.html", dist));
+  if (!(await index.exists())) {
+    return new Response(
+      "Demo is not built yet. Run `bun run example:openui:build` first.",
+      { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } },
+    );
+  }
+  const html = replaceMeta(await index.text(), options);
+  return new Response(html, {
+    status: options.status ?? 200,
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
 async function staticResponse(pathname: string): Promise<Response> {
   const rel = safeRelative(pathname);
   if (rel) {
@@ -256,17 +448,7 @@ async function staticResponse(pathname: string): Promise<Response> {
     }
   }
 
-  const index = Bun.file(new URL("index.html", dist));
-  if (await index.exists()) {
-    return new Response(index, {
-      headers: { "content-type": "text/html; charset=utf-8" },
-    });
-  }
-
-  return new Response(
-    "Demo is not built yet. Run `bun run example:openui:build` first.",
-    { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } },
-  );
+  return await indexHtmlResponse();
 }
 
 const server = Bun.serve({
@@ -291,6 +473,33 @@ const server = Bun.serve({
         return await ask(request);
       }
 
+      if (url.pathname === "/api/shares") {
+        if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+        return await createShare(request);
+      }
+
+      const shareApi = url.pathname.match(/^\/api\/shares\/([A-Za-z0-9_-]{8,32})(\/stats)?$/);
+      if (shareApi) {
+        if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
+        return shareApi[2] ? shareStatsResponse(shareApi[1]) : shareResponse(shareApi[1]);
+      }
+
+      if (url.pathname === "/api/events") {
+        if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+        return await recordShareEvent(request);
+      }
+
+      const sharePage = url.pathname.match(/^\/d\/([A-Za-z0-9_-]{8,32})\/?$/);
+      if (sharePage && (request.method === "GET" || request.method === "HEAD")) {
+        const record = shareStore.getShare(sharePage[1]);
+        return record
+          ? await indexHtmlResponse({
+              title: `${record.title} · RTK Ask`,
+              description: truncate(record.question, 180),
+            })
+          : await indexHtmlResponse({ status: 404 });
+      }
+
       if (
         url.pathname.startsWith("/api/") ||
         url.pathname === "/rt" ||
@@ -306,6 +515,7 @@ const server = Bun.serve({
       }
       return await staticResponse(url.pathname);
     } catch (error) {
+      if (error instanceof HttpError) return json({ error: error.message }, error.status);
       console.error("[openui-terminal] request failed", error);
       return json(
         { error: error instanceof Error ? error.message : String(error) },
@@ -316,6 +526,7 @@ const server = Bun.serve({
 });
 
 async function shutdown(): Promise<void> {
+  shareStore.close();
   await server.stop(true);
   process.exit(0);
 }
@@ -327,5 +538,6 @@ console.log(`OpenUI terminal: http://localhost:${PORT}`);
 console.log(`Ask:             POST http://localhost:${PORT}/api/ask`);
 console.log(`Model:           ${LLM_MODEL} @ ${LLM_API_BASE} (thinking: ${LLM_THINKING})${LLM_API_KEY ? "" : " — LLM_API_KEY is not set"}`);
 console.log(`Realtime Kit:    ${RTK_URL} (proxied /api/*, /rt/*, /udf/*)`);
+console.log(`Shares:          POST /api/shares · GET /d/:id · DB ${SHARE_DB}`);
 console.log("Dev:  bun run example:openui   (Vite on http://localhost:5192 proxies /api here)");
 console.log("Prod: bun run example:openui:build && bun run example:openui-server");

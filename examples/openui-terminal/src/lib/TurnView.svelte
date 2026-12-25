@@ -9,12 +9,19 @@
   } from "@openuidev/svelte-lang";
   import { library } from "./openui";
   import { toolProvider } from "./tools";
-  import type { Turn } from "./types";
+  import type { ShareState, Turn } from "./types";
 
   let {
     turn,
     onErrors,
-  }: { turn: Turn; onErrors: (errors: OpenUIError[]) => void } = $props();
+    onShare,
+    shareState,
+  }: {
+    turn: Turn;
+    onErrors: (errors: OpenUIError[]) => void;
+    onShare?: () => void;
+    shareState?: ShareState;
+  } = $props();
 
   let showSource = $state(false);
   let now = $state(performance.now());
@@ -38,6 +45,13 @@
       : `${Math.max(0, (turn.firstTokenAt - turn.startedAt) / 1000).toFixed(2)}s`,
   );
   const issueCount = $derived(turn.errors.length);
+  const canShare = $derived(
+    !turn.streaming &&
+      !turn.failure &&
+      !turn.shared &&
+      turn.program.trim().length > 0 &&
+      issueCount === 0,
+  );
 </script>
 
 <div class="turn-view">
@@ -86,16 +100,50 @@
       {#if turn.streaming}
         <span class="meta-item streaming"><span class="pulse"></span>Streaming · {elapsedText}</span>
       {:else if turn.program}
-        <span class="meta-item">OpenUI · {elapsedText}</span>
-        {#if firstTokenText}
-          <span class="meta-item">first token {firstTokenText}</span>
-        {/if}
-        {#if turn.model}
-          <span class="meta-item">{turn.model}</span>
+        {#if turn.shared}
+          <span class="meta-item shared-tag">Shared screen</span>
+          <span class="meta-item">live data</span>
+        {:else}
+          <span class="meta-item">OpenUI · {elapsedText}</span>
+          {#if firstTokenText}
+            <span class="meta-item">first token {firstTokenText}</span>
+          {/if}
+          {#if turn.model}
+            <span class="meta-item">{turn.model}</span>
+          {/if}
         {/if}
         <span class="meta-item" class:bad={issueCount > 0}>
           {issueCount === 0 ? "parsed clean" : `${issueCount} issue${issueCount === 1 ? "" : "s"}`}
         </span>
+        {#if onShare && canShare}
+          {#if shareState?.status === "created" && shareState.url}
+            <a
+              class="share-url"
+              href={shareState.url}
+              target="_blank"
+              rel="noopener"
+              title="Open the shared live screen"
+            >{shareState.url.replace(/^https?:\/\//, "")}</a>
+          {/if}
+          <button
+            type="button"
+            class="share-button"
+            class:copied={shareState?.status === "created" && shareState.copied}
+            onclick={onShare}
+            disabled={shareState?.status === "creating"}
+          >
+            {shareState?.status === "creating"
+              ? "Creating link…"
+              : shareState?.status === "created"
+                ? shareState.copied
+                  ? "Link copied ✓"
+                  : "Copy link"
+                : "Share live screen"}
+          </button>
+          {#if shareState?.status === "error"}
+            <span class="meta-item bad">{shareState.message}</span>
+          {/if}
+        {/if}
         <button
           type="button"
           class="link"
@@ -306,6 +354,56 @@
   }
 
   .link:hover {
+    color: var(--rtk-text, #e6e9ee);
+  }
+
+  .shared-tag {
+    color: var(--rtk-accent, #d4af37);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .share-button {
+    padding: 3px 10px;
+    border: 1px solid rgba(212, 175, 55, 0.45);
+    border-radius: 999px;
+    background: rgba(212, 175, 55, 0.08);
+    color: var(--rtk-accent, #d4af37);
+    font-family: var(--rtk-mono, ui-monospace, monospace);
+    font-size: 10px;
+    letter-spacing: 0.02em;
+    cursor: pointer;
+  }
+
+  .share-button:hover:not(:disabled) {
+    border-color: var(--rtk-accent, #d4af37);
+    background: rgba(212, 175, 55, 0.14);
+  }
+
+  .share-button.copied {
+    border-color: rgba(63, 185, 80, 0.5);
+    background: rgba(63, 185, 80, 0.1);
+    color: var(--rtk-up, #3fb950);
+  }
+
+  .share-button:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .share-url {
+    max-width: 240px;
+    overflow: hidden;
+    color: var(--rtk-muted, #8b95a3);
+    font-family: var(--rtk-mono, ui-monospace, monospace);
+    font-size: 10.5px;
+    text-decoration: none;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border-bottom: 1px dashed var(--rtk-border-strong, #313c4a);
+  }
+
+  .share-url:hover {
     color: var(--rtk-text, #e6e9ee);
   }
 
