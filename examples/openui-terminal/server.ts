@@ -22,6 +22,14 @@ const LLM_API_KEY = process.env.LLM_API_KEY ?? process.env.DEEPSEEK_API_KEY ?? "
 const LLM_MAX_TOKENS = Number(process.env.LLM_MAX_TOKENS ?? 4096);
 const LLM_TEMPERATURE = Number(process.env.LLM_TEMPERATURE ?? 0.2);
 const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS ?? 120_000);
+/** "disabled" (default) or "enabled" → sent as {"thinking": {"type": …}}; anything else omits the field. */
+const LLM_THINKING = process.env.LLM_THINKING ?? "disabled";
+
+function thinkingField(): Record<string, unknown> {
+  return LLM_THINKING === "disabled" || LLM_THINKING === "enabled"
+    ? { thinking: { type: LLM_THINKING } }
+    : {};
+}
 
 type ChatRole = "user" | "assistant";
 interface ChatMessage {
@@ -118,6 +126,7 @@ async function ask(request: Request): Promise<Response> {
         stream: true,
         temperature: LLM_TEMPERATURE,
         max_tokens: LLM_MAX_TOKENS,
+        ...thinkingField(),
       }),
       signal: controller.signal,
     });
@@ -272,6 +281,7 @@ const server = Bun.serve({
         return json({
           model: LLM_MODEL,
           llm: Boolean(LLM_API_KEY),
+          thinking: LLM_THINKING,
           rtk: RTK_URL,
         });
       }
@@ -315,7 +325,7 @@ process.on("SIGTERM", () => void shutdown());
 
 console.log(`OpenUI terminal: http://localhost:${PORT}`);
 console.log(`Ask:             POST http://localhost:${PORT}/api/ask`);
-console.log(`Model:           ${LLM_MODEL} @ ${LLM_API_BASE}${LLM_API_KEY ? "" : " (LLM_API_KEY is not set)"}`);
+console.log(`Model:           ${LLM_MODEL} @ ${LLM_API_BASE} (thinking: ${LLM_THINKING})${LLM_API_KEY ? "" : " — LLM_API_KEY is not set"}`);
 console.log(`Realtime Kit:    ${RTK_URL} (proxied /api/*, /rt/*, /udf/*)`);
 console.log("Dev:  bun run example:openui   (Vite on http://localhost:5192 proxies /api here)");
 console.log("Prod: bun run example:openui:build && bun run example:openui-server");

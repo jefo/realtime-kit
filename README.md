@@ -149,9 +149,10 @@ bun run example:openui
 bun run example:openui:eval --runs 2
 ```
 
-On `deepseek-flash` the current prompt passes 15/15 questions (32/32 turns clean
-over two runs) in ~2.2 s per answer; `deepseek-v4-pro` passes 15/15 but takes
-~13.5 s per answer. Definitions, limits and the eval table are in
+On `deepseek-flash` with thinking disabled the current prompt passes 14/15
+questions (31/32 turns clean over two runs) in ~1.3 s per answer; with thinking
+enabled it passed 15/15 in ~2.2 s. Tests stay on flash with thinking off for
+now. Definitions, limits and the eval table are in
 [`examples/openui-terminal/README.md`](examples/openui-terminal/README.md).
 
 ## Prior art

@@ -20,6 +20,14 @@ const API_BASE = (
   "https://api.deepseek.com/v1"
 ).replace(/\/$/, "");
 const API_KEY = process.env.LLM_API_KEY ?? process.env.DEEPSEEK_API_KEY ?? "";
+/** Thinking is off by default so eval runs stay fast and cheap. */
+const THINKING = process.env.LLM_THINKING ?? "disabled";
+
+function thinkingField(): Record<string, unknown> {
+  return THINKING === "disabled" || THINKING === "enabled"
+    ? { thinking: { type: THINKING } }
+    : {};
+}
 
 interface EvalQuestion {
   id: string;
@@ -274,6 +282,7 @@ async function callModel(
       stream_options: { include_usage: true },
       temperature,
       max_tokens: 4096,
+      ...thinkingField(),
     }),
     signal: AbortSignal.timeout(120_000),
   });
@@ -355,7 +364,9 @@ const parser = createParser(libraryJsonSchema, "Dashboard");
 const results: QuestionResult[] = [];
 const systemChars = systemPrompt.length;
 
-console.log(`OpenUI terminal eval · model=${model} · runs=${runs} · temperature=${temperature}`);
+console.log(
+  `OpenUI terminal eval · model=${model} · runs=${runs} · temperature=${temperature} · thinking=${THINKING}`,
+);
 console.log(`System prompt: ${systemChars} chars · questions: ${questions.length}\n`);
 
 for (const question of questions) {
@@ -510,6 +521,7 @@ if (args.out) {
       model,
       runs,
       temperature,
+      thinking: THINKING,
       systemPromptChars: systemChars,
       ranAt: new Date().toISOString(),
       apiBase: API_BASE,

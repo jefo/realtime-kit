@@ -141,9 +141,10 @@ Server environment:
 | Variable | Default | Notes |
 |---|---|---|
 | `LLM_API_KEY` / `DEEPSEEK_API_KEY` | — | required for `/api/ask`; without it `/api/meta` reports `llm:false` |
-| `LLM_MODEL` | `deepseek-flash` | any model id your endpoint serves |
+| `LLM_MODEL` | `deepseek-flash` | the model used for tests for now |
+| `LLM_THINKING` | `disabled` | sends `{"thinking":{"type":"disabled"}}`; `enabled` turns reasoning on, any other value omits the field for non-DeepSeek endpoints |
 | `LLM_API_BASE` / `DEEPSEEK_API_BASE` | `https://api.deepseek.com/v1` | OpenAI-compatible base URL |
-| `LLM_MAX_TOKENS` | `4096` | reasoning models can spend tokens before visible output |
+| `LLM_MAX_TOKENS` | `4096` | output cap; only matters when thinking is enabled |
 | `RTK_URL` | `http://localhost:8791` | where `examples/live-server.ts` runs |
 | `PORT` | `8792` | OpenUI server port |
 
@@ -156,23 +157,29 @@ browser uses. It reports parse errors, orphaned/unresolved statements, tool and
 component coverage, latency and token usage. It needs the same `LLM_API_KEY`:
 
 ```bash
+# thinking is disabled by default and tests use deepseek-flash only for now
 bun run example:openui:eval --runs 2
-bun run example:openui:eval --model deepseek-v4-pro --runs 1 --out /tmp/openui-eval.json
-bun run example:openui:eval --only regime_squeeze,liq_24h
+bun run example:openui:eval --only regime_squeeze,liq_24h --out /tmp/openui-eval.json
 ```
 
 What "passed" means: the program has a root, no parser errors, no unresolved or
 orphaned statements, calls only allowed tools without `Mutation()`, and uses the
 tools expected for the question. Expected components are reported separately.
 
-Results on 2026-12-25 (public exchange data, `temperature=0.2`, prompt context
-≈ 7.3k tokens including history; eval calls the model directly with the 27k-char
-system prompt):
+Results on 2026-12-25 (`deepseek-flash`, `thinking: disabled`,
+`temperature=0.2`, public exchange data; prompt context ≈ 7.3k tokens including
+history, system prompt 27k chars):
 
-| Model | Runs | Questions passed | Clean turns | Tools / components hit | Mean total | p95 total | Mean first token |
-|---|---|---|---|---|---|---|---|
-| `deepseek-flash` | 2 | 15 / 15 | 32 / 32 | 32 / 32, 32 / 32 | 2.2 s | 7.0 s | 1.4 s |
-| `deepseek-v4-pro` | 1 | 15 / 15 | 16 / 16 | 16 / 16, 16 / 16 | 13.5 s | 33.6 s | 12.1 s |
+| Runs | Questions passed | Clean turns | Tools / components hit | Mean total | p95 total | Mean first token |
+|---|---|---|---|---|---|---|
+| 2 | 14 / 15 | 31 / 32 | 32 / 32, 32 / 32 | 1.3 s | 1.5 s | 0.62 s |
+
+The one miss was a pure formatting slip: in the BTC/ETH matrix question the
+model wrote an extra `focus` helper that no component referenced, so it was
+dropped as orphaned. With thinking enabled (an earlier run in this session) the
+same prompt passed 15/15 over two runs, but averaged 2.2 s with a 1.4 s first
+token and occasionally spent reasoning tokens. Thinking is now off by default
+so tests stay fast and cheap; `deepseek-v4-pro` is not used for now.
 
 An earlier revision of the prompt (three tools, nine components) passed 8/12 on
 `flash`. It was not teaching that unreachable blocks are dropped, so some turns
@@ -181,8 +188,8 @@ created a `note` that was never listed in `Dashboard(...)`; one turn invented
 1,800-token budget while reasoning. The fixes live in `src/lib/contracts.ts`:
 valid examples that reference every block, rules that only listed components
 exist and that unanswerable questions get a `Note`-only dashboard, and a
-4,096-token default. The regime-map additions then passed their first eval
-without prompt tuning.
+4,096-token default. The regime-map additions passed their first eval without
+prompt tuning.
 
 ## What works and what to know
 
@@ -192,13 +199,13 @@ without prompt tuning.
   from remembered numbers.
 - **Regime coverage is explicit.** OKX history loads in the background after
   start (~30–40 s on this network because of its 5 requests / 2 s limit) and
-  Hyperliquid joins only once its in-memory 5-minute buckets reach back far
+  Hyperliquid joins only once the collector's own 30 s samples reach back far
   enough. The API reports `coverage` per venue rather than pretending all four
   are always present; early requests simply aggregate fewer venues.
-- **Model choice matters.** `deepseek-flash` occasionally emits reasoning tokens
-  before its answer (observed 6 s+ first token and one run with no visible output
-  before `max_tokens` was raised). For an interactive terminal, prefer a fast
-  non-thinking model or a fallback; the eval is there to compare them.
+- **Thinking is off by default.** Both the server and the eval send
+  `{"thinking": {"type": "disabled"}}` for DeepSeek; set `LLM_THINKING=enabled`
+  to compare. Reasoning models can spend seconds and tokens before visible
+  output, so tests stay on `deepseek-flash` with thinking disabled for now.
 - **The schema is the guardrail.** The renderer receives an allow-listed component
   library and Zod props; an invalid program is reported, not executed. Unknown
   components only remove the smallest broken piece.
