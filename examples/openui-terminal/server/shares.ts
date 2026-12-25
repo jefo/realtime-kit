@@ -12,6 +12,7 @@ import { dirname } from "node:path";
 export const SHARE_EVENTS = [
   "share_created",
   "shared_view",
+  "brief_view",
   "cta_click",
   "fork_started",
 ] as const;
@@ -33,6 +34,14 @@ export interface ShareStats {
   counts: Record<ShareEvent, number>;
 }
 
+export interface BriefingRecord {
+  slot: string;
+  shareId: string;
+  watchlist: string[];
+  generator: string;
+  createdAt: number;
+}
+
 const ID_BYTES = 9; // base64url → 12 url-safe characters
 
 export function isShareId(value: unknown): value is string {
@@ -52,12 +61,22 @@ interface CountRow {
   count: number;
 }
 
+interface BriefingRow {
+  slot: string;
+  shareId: string;
+  watchlist: string;
+  generator: string;
+  createdAt: number;
+}
+
 export class ShareStore {
   private readonly db: Database;
   private readonly findShare;
   private readonly insertShare;
   private readonly insertEvent;
   private readonly countEvents;
+  private readonly findBriefing;
+  private readonly upsertBriefing;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -79,6 +98,13 @@ export class ShareStore {
         ts INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS share_events_share_idx ON share_events (share_id, event);
+      CREATE TABLE IF NOT EXISTS briefings (
+        slot TEXT PRIMARY KEY,
+        share_id TEXT NOT NULL,
+        watchlist TEXT NOT NULL,
+        generator TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
     `);
     this.findShare = this.db.prepare(
       "SELECT id, question, program, title, created_at AS createdAt FROM shares WHERE id = ?",
@@ -91,6 +117,12 @@ export class ShareStore {
     );
     this.countEvents = this.db.prepare(
       "SELECT event, COUNT(*) AS count FROM share_events WHERE share_id = ? GROUP BY event",
+    );
+    this.findBriefing = this.db.prepare(
+      "SELECT slot, share_id AS shareId, watchlist, generator, created_at AS createdAt FROM briefings WHERE slot = ?",
+    );
+    this.upsertBriefing = this.db.prepare(
+      "INSERT INTO briefings (slot, share_id, watchlist, generator, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(slot) DO UPDATE SET share_id = excluded.share_id, watchlist = excluded.watchlist, generator = excluded.generator, created_at = excluded.created_at",
     );
   }
 
@@ -126,11 +158,45 @@ export class ShareStore {
     return true;
   }
 
-  /** Records a client funnel event for an existing share. */
-  recordEvent(id: string, event: ClientShareEvent): boolean {
+  /** Records a funnel event for an existing share; false when the id is unknown. */
+  recordEvent(id: string, event: ShareEvent): boolean {
     if (!this.getShare(id)) return false;
     this.insertEvent.run(id, event, Date.now());
     return true;
+  }
+
+  getBriefing(slot: string): BriefingRecord | null {
+    const row = this.findBriefing.get(slot) as BriefingRow | null;
+    if (!row) return null;
+    let watchlist: string[] = [];
+    try {
+      const parsed = JSON.parse(row.watchlist) as unknown;
+      if (Array.isArray(parsed)) watchlist = parsed.filter((item): item is string => typeof item === "string");
+    } catch {
+      // an unreadable watchlist keeps the empty array
+    }
+    return {
+      slot: row.slot,
+      shareId: row.shareId,
+      watchlist,
+      generator: row.generator,
+      createdAt: row.createdAt,
+    };
+  }
+
+  saveBriefing(input: {
+    slot: string;
+    shareId: string;
+    watchlist: string[];
+    generator: string;
+  }): void {
+    this.upsertBriefing.run(
+      input.slot,
+      input.shareId,
+      JSON.stringify(input.watchlist),
+      input.generator,
+      Date.now(),
+    );
   }
 
   getStats(id: string): ShareStats | null {

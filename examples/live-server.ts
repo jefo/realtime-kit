@@ -1425,8 +1425,24 @@ const server = Bun.serve({
             503,
           );
         }
-        const snapshot = regimeCollector.getSnapshot(requested);
-        if (snapshot.points.length === 0) {
+        let assets: string[] | undefined;
+        const assetsParam = url.searchParams.get("assets");
+        if (assetsParam !== null) {
+          const parsed = [
+            ...new Set(
+              assetsParam
+                .split(",")
+                .map((asset) => asset.trim().toUpperCase())
+                .filter((asset) => /^[A-Z0-9]{1,15}$/.test(asset)),
+            ),
+          ].slice(0, 10);
+          if (parsed.length === 0) {
+            return json({ error: "assets must be a comma-separated list of symbols" }, 400);
+          }
+          assets = parsed;
+        }
+        const snapshot = regimeCollector.getSnapshot(requested, assets);
+        if (snapshot.points.length === 0 && !assets) {
           return json(
             {
               error: "Regime data is warming up: no comparable points yet",

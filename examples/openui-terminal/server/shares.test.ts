@@ -39,6 +39,7 @@ describe("ShareStore", () => {
       expect(stats?.counts).toEqual({
         share_created: 1,
         shared_view: 0,
+        brief_view: 0,
         cta_click: 0,
         fork_started: 0,
       });
@@ -47,11 +48,13 @@ describe("ShareStore", () => {
       expect(store.recordView(id)).toBe(true);
       expect(store.recordEvent(id, "cta_click")).toBe(true);
       expect(store.recordEvent(id, "fork_started")).toBe(true);
+      expect(store.recordEvent(id, "brief_view")).toBe(true);
 
       stats = store.getStats(id);
       expect(stats?.counts).toEqual({
         share_created: 1,
         shared_view: 2,
+        brief_view: 1,
         cta_click: 1,
         fork_started: 1,
       });
@@ -81,6 +84,12 @@ describe("ShareStore", () => {
       }
       expect(ids.size).toBe(25);
       const kept = [...ids][0];
+      first.saveBriefing({
+        slot: "2026-12-25|BTC,ETH,SOL",
+        shareId: kept,
+        watchlist: ["BTC", "ETH", "SOL"],
+        generator: "model",
+      });
       first.close();
 
       const second = new ShareStore(path);
@@ -90,12 +99,41 @@ describe("ShareStore", () => {
       expect(second.getStats(kept)?.counts).toEqual({
         share_created: 1,
         shared_view: 1,
+        brief_view: 0,
         cta_click: 1,
         fork_started: 0,
+      });
+      expect(second.getBriefing("2026-12-25|BTC,ETH,SOL")).toMatchObject({
+        shareId: kept,
+        watchlist: ["BTC", "ETH", "SOL"],
+        generator: "model",
       });
       second.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("briefings are stored per slot and replaced on refresh", () => {
+    const store = new ShareStore(":memory:");
+    try {
+      expect(store.getBriefing("2026-12-25|BTC,ETH,SOL")).toBeNull();
+      const first = store.createShare({ ...sample, title: "Briefing v1" });
+      const second = store.createShare({ ...sample, title: "Briefing v2" });
+      const slot = "2026-12-25|BTC,ETH,SOL";
+
+      store.saveBriefing({ slot, shareId: first.id, watchlist: ["BTC", "ETH", "SOL"], generator: "model" });
+      expect(store.getBriefing(slot)?.shareId).toBe(first.id);
+
+      store.saveBriefing({ slot, shareId: second.id, watchlist: ["BTC", "ETH"], generator: "template" });
+      const replaced = store.getBriefing(slot);
+      expect(replaced?.shareId).toBe(second.id);
+      expect(replaced?.watchlist).toEqual(["BTC", "ETH"]);
+      expect(replaced?.generator).toBe("template");
+
+      expect(store.getBriefing("2026-12-26|BTC,ETH,SOL")).toBeNull();
+    } finally {
+      store.close();
     }
   });
 });

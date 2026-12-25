@@ -18,11 +18,17 @@ with a working terminal view instead of prose. This example pairs
   `/d/:id`; a visitor sees the same screen re-rendered on fresh data and can
   fork it with their own question. The funnel is measured:
   `share_created → shared_view → cta_click → fork_started`.
+- **A daily morning briefing.** `/brief` composes a watchlist-personalized
+  dashboard for the day (24h liquidations, 4h regime map, watchlist rows,
+  funding extremes), saves it as a share, caches it per UTC day + watchlist, and
+  lets the reader regenerate or fork it.
 
 ![Short-squeeze radar: the regime map highlights the short-squeeze quadrant](docs/screenshot-regime.png)
 
 More: [funding answer](docs/screenshot.png) ·
-[liquidations answer](docs/screenshot-liquidations.png).
+[liquidations answer](docs/screenshot-liquidations.png) ·
+[shared live screen](docs/screenshot-shared.png) ·
+[morning briefing](docs/screenshot-briefing.png).
 
 ## How it works
 
@@ -52,7 +58,7 @@ More: [funding answer](docs/screenshot.png) ·
 | `get_funding` | `/api/funding` | top-volume Binance USD-M pairs, sorted by funding or volume |
 | `get_funding_matrix` | `/api/funding-matrix` | per-asset 8h funding on Binance / OKX / Bybit and the max−min spread |
 | `get_liquidations` | `/api/liquidations` | USD totals, hourly long/short buckets, per-asset breakdown, latest events for `h1`–`h24` |
-| `get_regime_map` | `/api/regime-map` | top-volume perps as price Δ% × OI Δ% bubbles per quadrant, counts and venue coverage for `15m`, `1h`, `4h` |
+| `get_regime_map` | `/api/regime-map` | top-volume perps as price Δ% × OI Δ% bubbles per quadrant, counts and venue coverage for `15m`, `1h`, `4h`; optional `assets` filter for a watchlist |
 
 | Component | Draws |
 |---|---|
@@ -163,6 +169,50 @@ curl -sS http://localhost:8792/api/shares/<id>/stats
 # {"shareId":"…","title":"Short-squeeze radar","counts":{"share_created":1,"shared_view":2,"cta_click":1,"fork_started":1}}
 ```
 
+## Morning briefing — the daily ritual slice
+
+![Morning briefing: watchlist, 4h regime map, 24h liquidations, funding extremes and two notes](docs/screenshot-briefing.png)
+
+`/brief` is the morning operation: a trader opens one screen and within minutes
+knows what happened overnight, where their watchlist sits in the OI × price
+regime, and where funding is crowded. It is the same OpenUI library, saved with
+the same share store, so a briefing is automatically a live link and forkable
+context.
+
+- **Request:** `POST /api/brief` with `{ watchlist?: string[] | string, refresh?: boolean }`.
+  Watchlists are normalized (uppercase `A-Z0-9`, deduped, 1–6 symbols; default
+  `BTC, ETH, SOL`). The slot is `<UTC date>|<watchlist>`, so each watchlist gets
+  one cached briefing per UTC day.
+- **Composition:** the model gets the same system prompt plus a briefing task:
+  24h liquidations, `get_regime_map({ window: "4h" })` for the market and
+  `get_regime_map({ window: "4h", assets: watchlist })` for the watchlist,
+  `get_funding({ sort: "funding_desc", limit: 6 })`, arranged as four Metrics,
+  `RegimeScatter`, `RegimeTable` (watchlist), `LiquidationChart`,
+  `FundingTable` and two `Note`s. The result is validated with
+  `server/program.ts`; if the model fails or returns an unclean program, a
+  deterministic fallback template (`fallbackBriefingProgram`) produces the same
+  structure — the briefing keeps working without a model key.
+- **Result:** the program is stored as a regular share (`share_created`,
+  `brief_view`) and mapped to its slot in the `briefings` table; the response is
+  `{ shareId, url, title, question, program, watchlist, generator: "model" |
+  "template", cached, dateKey }`. `refresh: true` composes a new share and
+  replaces the slot; old links keep rendering their old program. Repeated
+  reads on the same day return `cached: true` and only bump `brief_view`.
+- **UI:** `/brief` has a watchlist input (persisted in `localStorage` as
+  `rtk-brief-watchlist`), Apply, Regenerate, Copy live link (the `/d/:id`
+  address), and Ask a follow-up (records `cta_click`, opens `/?fork=id`). A
+  "Morning briefing" link in the terminal topbar points to `/brief`.
+- **Metrics:** `brief_view` counts briefing reads, including cached ones;
+  `briefings` rows record which watchlists are actually requested and whether
+  the model or the fallback composed them; `cta_click` / `fork_started` reuse
+  the share funnel.
+
+```bash
+curl -sS -X POST http://localhost:8792/api/brief \
+  -H 'content-type: application/json' -d '{"watchlist":["BTC","ETH","SOL"]}'
+curl -sS http://localhost:8792/api/shares/<shareId>/stats
+```
+
 ## Run
 
 ```bash
@@ -212,19 +262,25 @@ orphaned statements, calls only allowed tools without `Mutation()`, and uses the
 tools expected for the question. Expected components are reported separately.
 
 Results on 2026-12-25 (`deepseek-flash`, `thinking: disabled`,
-`temperature=0.2`, public exchange data; prompt context ≈ 7.3k tokens including
-history, system prompt 27k chars):
+`temperature=0.2`, public exchange data; prompt context ≈ 7.4k tokens including
+history, system prompt 27.5k chars):
 
 | Runs | Questions passed | Clean turns | Tools / components hit | Mean total | p95 total | Mean first token |
 |---|---|---|---|---|---|---|
-| 2 | 14 / 15 | 31 / 32 | 32 / 32, 32 / 32 | 1.3 s | 1.5 s | 0.62 s |
+| 2 | 14 / 15 | 30 / 32 | 32 / 32, 32 / 32 | 1.3 s | 1.8 s | 0.65 s |
 
-The one miss was a pure formatting slip: in the BTC/ETH matrix question the
-model wrote an extra `focus` helper that no component referenced, so it was
-dropped as orphaned. With thinking enabled (an earlier run in this session) the
-same prompt passed 15/15 over two runs, but averaged 2.2 s with a 1.4 s first
-token and occasionally spent reasoning tokens. Thinking is now off by default
-so tests stay fast and cheap; `deepseek-v4-pro` is not used for now.
+The recurring miss is a formatting slip: in the BTC/ETH matrix question the
+model writes an extra filtered/sorted helper (`focus` or `rows`) that no
+component references, so it is dropped as orphaned. Everything else passes,
+including all three regime-map questions. With thinking enabled (an earlier
+prompt revision, also before the briefing work) the eval passed 15/15 over two
+runs but averaged 2.2 s with a 1.4 s first token and occasionally spent
+reasoning tokens. Thinking is off by default so tests stay fast and cheap;
+`deepseek-v4-pro` is not used for now.
+
+The briefing prompt is not part of the 15-question terminal eval; its generator
+is covered by `server/briefings.test.ts` (clean fallback, model pass-through,
+cache, refresh) and the browser flow is exercised end-to-end.
 
 An earlier revision of the prompt (three tools, nine components) passed 8/12 on
 `flash`. It was not teaching that unreachable blocks are dropped, so some turns
@@ -262,6 +318,12 @@ prompt tuning.
   stored program against live data; numbers will differ from what the author
   saw. Programs are validated on save, but there is no auth, moderation, rate
   limiting, deletion or expiry yet — anyone with the link can view it.
+- **The briefing is cached per UTC day and watchlist.** `refresh: true` creates
+  a new share and replaces the slot; old links keep rendering their saved
+  program. The model composes from the same contracts and falls back to a
+  deterministic template, so `generator` tells you which path produced today's
+  brief. With no users/accounts yet, `brief_view`/`cta_click` measure operations
+  but not per-person next-day return.
 - **Peer version.** `@openuidev/svelte-lang@1.3.2` needs `svelte ^5.50.3`; this
   repo uses 5.59.1.
 
@@ -274,10 +336,13 @@ prompt tuning.
   tools and prompt from one set of contracts.
 - `src/lib/components/` — the eleven Svelte components.
 - `src/lib/tools.ts`, `src/lib/format.ts` — Query tools and value formatting.
-- `server.ts` — model streaming, share API + OG meta injection, RTK proxy,
-  static serving; `server/shares.ts` is the SQLite store for shared screens and
-  funnel events, `server/shares.test.ts` covers it.
+- `server.ts` — model streaming, share API + OG meta injection, briefing API,
+  RTK proxy, static serving. `server/shares.ts` is the SQLite store for shared
+  screens, briefing slots and funnel events; `server/briefings.ts` composes and
+  caches the briefing; `server/program.ts` validates programs and extracts
+  titles. Each has a `*.test.ts` next to it.
 - `examples/regime/` (in `examples/`) — pure regime classification, collector
   and unit tests, used by `examples/live-server.ts`.
 - `scripts/eval.ts`, `tests/contracts.test.ts` — mini eval and contract tests.
-- `docs/` — screenshots: funding, liquidations, regime map, shared screen.
+- `docs/` — screenshots: funding, liquidations, regime map, shared screen,
+  morning briefing.

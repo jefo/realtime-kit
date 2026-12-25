@@ -37,3 +37,17 @@ export interface ShareState {
   copied?: boolean;
   message?: string;
 }
+
+/** `POST /api/brief` response: the saved briefing share plus its slot metadata. */
+export interface BriefingResult {
+  shareId: string;
+  url: string;
+  title: string;
+  question: string;
+  program: string;
+  createdAt: number;
+  watchlist: string[];
+  generator: "model" | "template";
+  cached: boolean;
+  dateKey: string;
+}

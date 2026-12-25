@@ -367,11 +367,16 @@ export const toolSchemas = {
   get_regime_map: {
     name: "get_regime_map",
     description:
-      "Open-interest × price regime map for the top-volume Binance USD-M perpetuals (about 50 assets). For each asset over the chosen lookback window: priceChangePercent is the % change in Binance mark price; oiChangePercent is the % change in open interest in USD aggregated across Binance, Bybit, OKX and (once collected) Hyperliquid, using the same venues at both ends; fundingAprPercent is the open-interest-weighted annualized funding %; volume24hUsd is Binance 24h quote volume. regime is the quadrant: 'new_longs' (price up, OI up), 'short_squeeze' (price up, OI down), 'new_shorts' (price down, OI up), 'long_flush' (price down, OI down). Also returns counts per quadrant and venue coverage (how many assets include each venue). window is '15m', '1h' (default) or '4h'; points are sorted by 24h volume descending.",
+      "Open-interest × price regime map for the top-volume Binance USD-M perpetuals (about 50 assets). For each asset over the chosen lookback window: priceChangePercent is the % change in Binance mark price; oiChangePercent is the % change in open interest in USD aggregated across Binance, Bybit, OKX and (once collected) Hyperliquid, using the same venues at both ends; fundingAprPercent is the open-interest-weighted annualized funding %; volume24hUsd is Binance 24h quote volume. regime is the quadrant: 'new_longs' (price up, OI up), 'short_squeeze' (price up, OI down), 'new_shorts' (price down, OI up), 'long_flush' (price down, OI down). Also returns counts per quadrant and venue coverage (how many assets include each venue). window is '15m', '1h' (default) or '4h'; points are sorted by 24h volume descending. Optional assets: ['BTC','ETH','SOL'] restricts points, counts and coverage to those symbols (use it for a watchlist).",
     inputSchema: {
       type: "object",
       properties: {
         window: { type: "string", enum: ["15m", "1h", "4h"] },
+        assets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional asset symbols to filter by, e.g. ['BTC','ETH','SOL'].",
+        },
       },
     },
     outputSchema: {

@@ -464,8 +464,8 @@ export class RegimeCollector {
     }
   }
 
-  /** Builds a snapshot for one window from the in-memory caches. */
-  getSnapshot(window: RegimeWindow): RegimeSnapshot {
+  /** Builds a snapshot for one window from the in-memory caches; `assets` optionally restricts the points. */
+  getSnapshot(window: RegimeWindow, assets?: string[]): RegimeSnapshot {
     const now = Date.now();
     const thenTs = targetBucket(now, REGIME_WINDOW_MS[window]);
     const points: RegimePoint[] = [];
@@ -541,13 +541,19 @@ export class RegimeCollector {
     }
 
     points.sort((a, b) => b.volume24hUsd - a.volume24hUsd);
+    const wanted =
+      assets && assets.length > 0
+        ? new Set(assets.map((asset) => asset.toUpperCase()))
+        : null;
+    const visible = wanted ? points.filter((point) => wanted.has(point.asset.toUpperCase())) : points;
+
     const coverage: Record<RegimeVenue, number> = {
       binance: 0,
       bybit: 0,
       okx: 0,
       hyperliquid: 0,
     };
-    for (const point of points) {
+    for (const point of visible) {
       for (const venue of point.venues) coverage[venue] += 1;
     }
 
@@ -557,8 +563,8 @@ export class RegimeCollector {
       thenTs,
       universeSize: this.universe.length,
       coverage,
-      counts: summarizeRegimes(points),
-      points,
+      counts: summarizeRegimes(visible),
+      points: visible,
     };
   }
 

@@ -132,7 +132,9 @@ own samples reach back far enough — Hyperliquid, and sorts every asset into on
 four quadrants: new longs, short squeeze, new shorts, long flush. A finished
 answer can also be shared as a **live link**: `/d/:id` re-renders the saved OpenUI
 Lang program on fresh data and lets the visitor fork it with their own question.
-It uses
+`/brief` turns the same pieces into a **daily morning briefing**: a watchlist-aware
+dashboard (24h liquidations, 4h regime map, funding extremes) composed once per
+UTC day and watchlist, cached, regenerable and shareable the same way. It uses
 `@openuidev/svelte-lang` in the browser and `@openuidev/lang-core` on the server
 for the prompt generated from the same component contracts.
 
@@ -153,9 +155,10 @@ bun run example:openui:eval --runs 2
 ```
 
 On `deepseek-flash` with thinking disabled the current prompt passes 14/15
-questions (31/32 turns clean over two runs) in ~1.3 s per answer; with thinking
-enabled it passed 15/15 in ~2.2 s. Tests stay on flash with thinking off for
-now. Definitions, limits and the eval table are in
+questions (30/32 turns clean over two runs) in ~1.3 s per answer; the one
+recurring miss is an unused helper in the BTC/ETH matrix question. With thinking
+enabled an earlier prompt passed 15/15 in ~2.2 s. Tests stay on flash with
+thinking off for now. Definitions, limits and the eval table are in
 [`examples/openui-terminal/README.md`](examples/openui-terminal/README.md).
 
 ## Prior art

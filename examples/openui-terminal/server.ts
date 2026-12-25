@@ -1,6 +1,11 @@
-import { createParser } from "@openuidev/lang-core";
 import { fileURLToPath } from "node:url";
-import { libraryJsonSchema, systemPrompt } from "./src/lib/prompt";
+import { systemPrompt } from "./src/lib/prompt";
+import {
+  BriefingManager,
+  normalizeWatchlist,
+  type BriefingMessage,
+} from "./server/briefings";
+import { checkProgram, extractProgramTitle, truncateText } from "./server/program";
 import { ShareStore, isShareId, type ClientShareEvent } from "./server/shares";
 
 /**
@@ -45,7 +50,7 @@ const SHARE_DB =
 const MAX_SHARE_QUESTION_CHARS = 600;
 const MAX_SHARE_PROGRAM_CHARS = 20_000;
 const shareStore = new ShareStore(SHARE_DB);
-const shareParser = createParser(libraryJsonSchema, "Dashboard");
+let briefingManager: BriefingManager;
 
 class HttpError extends Error {
   constructor(
@@ -94,11 +99,6 @@ function parseMessages(body: unknown): ChatMessage[] | string {
   return messages;
 }
 
-function truncate(value: string, max: number): string {
-  const single = value.replace(/\s+/g, " ").trim();
-  return single.length > max ? `${single.slice(0, Math.max(1, max - 1))}…` : single;
-}
-
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
@@ -135,39 +135,66 @@ function replaceMeta(
   return output;
 }
 
-/** Stored programs must parse cleanly against the same library the browser renders. */
-function checkShareProgram(program: string): { ok: boolean; problems: string[] } {
-  const result = shareParser.parse(program);
-  const problems: string[] = [];
-  if (result.root === null) problems.push("the program has no Dashboard root");
-  if (result.meta.incomplete) problems.push("the program is incomplete");
-  for (const error of result.meta.errors) problems.push(`${error.code}: ${error.message}`);
-  for (const name of result.meta.unresolved) problems.push(`unresolved reference: ${name}`);
-  for (const name of result.meta.orphaned) problems.push(`unused statement: ${name}`);
-  return { ok: problems.length === 0, problems };
-}
-
-function extractShareTitle(program: string, fallback: string): string {
-  const match = program.match(/\bDashboard\(\s*("(?:[^"\\]|\\.)*")/);
-  if (match) {
-    try {
-      const title = JSON.parse(match[1]) as unknown;
-      if (typeof title === "string" && title.trim()) return truncate(title, 120);
-    } catch {
-      // fall through to the question
-    }
-  }
-  return truncate(fallback, 120);
-}
-
 async function readJsonBody(request: Request, maxChars: number): Promise<unknown> {
   const text = await request.text();
   if (text.length > maxChars) throw new HttpError(413, "Request body is too large");
+  if (!text.trim()) return {};
   try {
     return JSON.parse(text);
   } catch {
     throw new HttpError(400, "Invalid JSON body");
   }
+}
+
+/** Non-streaming completion used to compose the morning briefing. */
+async function completeChat(messages: BriefingMessage[]): Promise<string> {
+  if (!LLM_API_KEY) throw new Error("LLM_API_KEY is not set");
+  const response = await fetch(`${LLM_API_BASE}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json",
+      authorization: `Bearer ${LLM_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: LLM_MODEL,
+      messages,
+      stream: false,
+      temperature: 0.3,
+      max_tokens: 2500,
+      ...thinkingField(),
+    }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new Error(`LLM ${response.status}: ${text.slice(0, 200)}`);
+  }
+  const payload = (await response.json()) as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+  };
+  const content = payload.choices?.[0]?.message?.content;
+  return typeof content === "string" ? content : "";
+}
+
+briefingManager = new BriefingManager({
+  store: shareStore,
+  complete: completeChat,
+  systemPrompt,
+  onFallback: (reason) => console.warn(`[brief] template fallback: ${reason}`),
+});
+
+async function handleBrief(request: Request): Promise<Response> {
+  const body = await readJsonBody(request, 4_000);
+  const input =
+    body && typeof body === "object"
+      ? (body as { watchlist?: unknown; refresh?: unknown })
+      : {};
+  return json(
+    await briefingManager.get(normalizeWatchlist(input.watchlist), {
+      refresh: input.refresh === true,
+    }),
+  );
 }
 
 async function createShare(request: Request): Promise<Response> {
@@ -187,7 +214,7 @@ async function createShare(request: Request): Promise<Response> {
     return json({ error: `program must be 1-${MAX_SHARE_PROGRAM_CHARS} characters` }, 400);
   }
 
-  const check = checkShareProgram(program);
+  const check = checkProgram(program);
   if (!check.ok) {
     return json(
       {
@@ -198,7 +225,7 @@ async function createShare(request: Request): Promise<Response> {
     );
   }
 
-  const title = extractShareTitle(program, question);
+  const title = extractProgramTitle(program, question);
   const record = shareStore.createShare({ question, program, title });
   return json(
     { id: record.id, url: `/d/${record.id}`, title: record.title, createdAt: record.createdAt },
@@ -489,15 +516,31 @@ const server = Bun.serve({
         return await recordShareEvent(request);
       }
 
+      if (url.pathname === "/api/brief") {
+        if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+        return await handleBrief(request);
+      }
+
       const sharePage = url.pathname.match(/^\/d\/([A-Za-z0-9_-]{8,32})\/?$/);
       if (sharePage && (request.method === "GET" || request.method === "HEAD")) {
         const record = shareStore.getShare(sharePage[1]);
         return record
           ? await indexHtmlResponse({
               title: `${record.title} · RTK Ask`,
-              description: truncate(record.question, 180),
+              description: truncateText(record.question, 180),
             })
           : await indexHtmlResponse({ status: 404 });
+      }
+
+      if (
+        (url.pathname === "/brief" || url.pathname === "/brief/") &&
+        (request.method === "GET" || request.method === "HEAD")
+      ) {
+        return await indexHtmlResponse({
+          title: "Morning briefing · RTK Ask",
+          description:
+            "Today's perpetuals briefing: overnight liquidations, open-interest regime, funding and a watchlist.",
+        });
       }
 
       if (
@@ -539,5 +582,6 @@ console.log(`Ask:             POST http://localhost:${PORT}/api/ask`);
 console.log(`Model:           ${LLM_MODEL} @ ${LLM_API_BASE} (thinking: ${LLM_THINKING})${LLM_API_KEY ? "" : " — LLM_API_KEY is not set"}`);
 console.log(`Realtime Kit:    ${RTK_URL} (proxied /api/*, /rt/*, /udf/*)`);
 console.log(`Shares:          POST /api/shares · GET /d/:id · DB ${SHARE_DB}`);
+console.log(`Briefing:        POST /api/brief → GET /brief`);
 console.log("Dev:  bun run example:openui   (Vite on http://localhost:5192 proxies /api here)");
 console.log("Prod: bun run example:openui:build && bun run example:openui-server");

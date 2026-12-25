@@ -3,10 +3,12 @@
   import { ThemeProvider } from "@rtkit/terminal-kit";
   import type { OpenUIError } from "@openuidev/svelte-lang";
   import TurnView from "./lib/TurnView.svelte";
-  import type { AskMessage, SharedScreen, ShareState, Turn } from "./lib/types";
+  import type { AskMessage, BriefingResult, SharedScreen, ShareState, Turn } from "./lib/types";
   import "./app.css";
 
   const SHARE_ID_RE = /^[A-Za-z0-9_-]{8,32}$/;
+  const DEFAULT_WATCHLIST = ["BTC", "ETH", "SOL"];
+  const WATCHLIST_KEY = "rtk-brief-watchlist";
 
   const SUGGESTIONS = [
     {
@@ -42,8 +44,8 @@
   let meta = $state<{ model: string; llm: boolean; thinking?: string } | null>(null);
   let turnSeq = 0;
 
-  /** "shared" is the public `/d/:id` view; "terminal" is the ask/fork experience. */
-  let mode = $state<"terminal" | "shared">("terminal");
+  /** "shared" is the public `/d/:id` view, "brief" the daily `/brief` ritual. */
+  let mode = $state<"terminal" | "shared" | "brief">("terminal");
   let sharedStatus = $state<"loading" | "ready" | "missing" | "error">("loading");
   let sharedRecord = $state<SharedScreen | null>(null);
   let sharedTurn = $state<Turn | null>(null);
@@ -54,6 +56,16 @@
   let activeForkId = $state<string | null>(null);
   let shareStates = $state<Record<number, ShareState>>({});
 
+  // Morning briefing (/brief)
+  let briefStatus = $state<"loading" | "ready" | "error">("loading");
+  let briefing = $state<BriefingResult | null>(null);
+  let briefTurn = $state<Turn | null>(null);
+  let briefError = $state<string | null>(null);
+  let briefWatchlist = $state<string[]>([...DEFAULT_WATCHLIST]);
+  let briefInput = $state(DEFAULT_WATCHLIST.join(", "));
+  let briefBusy = $state(false);
+  let briefLinkCopied = $state(false);
+
   onMount(() => {
     fetch("/api/meta")
       .then((response) => (response.ok ? response.json() : null))
@@ -61,6 +73,15 @@
         if (data) meta = data;
       })
       .catch(() => undefined);
+
+    if (window.location.pathname === "/brief" || window.location.pathname === "/brief/") {
+      mode = "brief";
+      const stored = loadStoredWatchlist();
+      briefWatchlist = stored;
+      briefInput = stored.join(", ");
+      void requestBriefing(stored, false);
+      return;
+    }
 
     const pathMatch = window.location.pathname.match(/^\/d\/([^/]+)\/?$/);
     if (pathMatch) {
@@ -144,6 +165,108 @@
     forking = true;
     recordShareEvent("cta_click", record.id);
     window.location.href = `/?fork=${encodeURIComponent(record.id)}`;
+  }
+
+  function parseWatchlistInput(value: string): string[] {
+    const out: string[] = [];
+    for (const part of value.split(/[,\s]+/)) {
+      const token = part.trim().toUpperCase();
+      if (!/^[A-Z0-9]{1,12}$/.test(token) || out.includes(token)) continue;
+      out.push(token);
+      if (out.length >= 6) break;
+    }
+    return out.length > 0 ? out : [...DEFAULT_WATCHLIST];
+  }
+
+  function loadStoredWatchlist(): string[] {
+    try {
+      const raw = window.localStorage.getItem(WATCHLIST_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) return parseWatchlistInput(parsed.join(","));
+      }
+    } catch {
+      // storage can be unavailable in private contexts
+    }
+    return [...DEFAULT_WATCHLIST];
+  }
+
+  function saveWatchlist(watchlist: string[]) {
+    try {
+      window.localStorage.setItem(WATCHLIST_KEY, JSON.stringify(watchlist));
+    } catch {
+      // ignore unavailable storage
+    }
+  }
+
+  async function requestBriefing(watchlist: string[], refresh: boolean) {
+    briefBusy = true;
+    briefError = null;
+    briefLinkCopied = false;
+    if (!briefing) briefStatus = "loading";
+    try {
+      const response = await fetch("/api/brief", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ watchlist, refresh }),
+      });
+      const data = (await response.json().catch(() => null)) as
+        | (BriefingResult & { error?: string })
+        | null;
+      if (!response.ok || !data?.shareId) {
+        throw new Error(data?.error ?? `Briefing request failed (${response.status})`);
+      }
+      briefing = data;
+      briefWatchlist = data.watchlist;
+      briefInput = data.watchlist.join(", ");
+      briefTurn = sharedTurnFrom({
+        id: data.shareId,
+        question: data.question,
+        program: data.program,
+        title: data.title,
+        createdAt: data.createdAt,
+      });
+      briefStatus = "ready";
+      saveWatchlist(data.watchlist);
+    } catch (error) {
+      briefError = error instanceof Error ? error.message : String(error);
+      briefStatus = briefing ? "ready" : "error";
+    } finally {
+      briefBusy = false;
+    }
+  }
+
+  function applyBriefWatchlist() {
+    if (briefBusy) return;
+    void requestBriefing(parseWatchlistInput(briefInput), false);
+  }
+
+  function regenerateBriefing() {
+    if (briefBusy) return;
+    void requestBriefing(briefWatchlist, true);
+  }
+
+  function handleBriefKey(event: KeyboardEvent) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      applyBriefWatchlist();
+    }
+  }
+
+  function handleBriefErrors(errors: OpenUIError[]) {
+    if (briefTurn) briefTurn.errors = errors;
+  }
+
+  async function copyBriefLink() {
+    if (!briefing) return;
+    const url = `${window.location.origin}${briefing.url}`;
+    briefLinkCopied = await copyText(url);
+  }
+
+  function openBriefFork() {
+    if (!briefing) return;
+    recordShareEvent("cta_click", briefing.shareId);
+    window.location.href = `/?fork=${encodeURIComponent(briefing.shareId)}`;
   }
 
   function goToTerminal() {
@@ -318,17 +441,27 @@
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark">RTK</span>
-        <span class="brand-name">{mode === "shared" ? "Shared screen" : "Ask the terminal"}</span>
+        <span class="brand-name">
+          {mode === "shared" ? "Shared screen" : mode === "brief" ? "Morning briefing" : "Ask the terminal"}
+        </span>
       </div>
       <div class="topbar-right">
         {#if mode === "shared"}
           <span class="chip">OpenUI Lang</span>
           <span class="chip">live data</span>
+          <a class="ghost link-button" href="/">Open terminal</a>
+        {:else if mode === "brief"}
+          <span class="chip">OpenUI Lang</span>
+          {#if meta}
+            <span class="chip">{meta.model}</span>
+          {/if}
+          <a class="ghost link-button" href="/">Open terminal</a>
         {:else}
           <span class="chip">OpenUI Lang</span>
           {#if meta}
             <span class="chip">{meta.model}</span>
           {/if}
+          <a class="ghost link-button" href="/brief">Morning briefing</a>
           {#if turns.length > 0}
             <button type="button" class="ghost" onclick={resetChat} disabled={busy}>New question</button>
           {/if}
@@ -383,6 +516,77 @@
               <button type="button" class="ask-button" onclick={goToTerminal}>
                 Open the terminal →
               </button>
+            </div>
+          {/if}
+        </section>
+      {:else if mode === "brief"}
+        <section class="brief-stage" aria-live="polite">
+          <p class="kicker">Morning briefing · {briefing?.dateKey ?? "today"} UTC</p>
+          <h1 class="shared-title">Overnight in perpetuals</h1>
+          <p class="brief-lede">
+            A daily five-minute check composed as a live OpenUI screen: liquidations, the
+            open-interest regime map, your watchlist and funding extremes. Numbers refresh while
+            you read.
+          </p>
+
+          <div class="brief-controls">
+            <label class="brief-label" for="brief-watch">Watchlist</label>
+            <input
+              id="brief-watch"
+              class="brief-input"
+              bind:value={briefInput}
+              placeholder="BTC, ETH, SOL"
+              autocomplete="off"
+              disabled={briefBusy}
+              onkeydown={handleBriefKey}
+            />
+            <button type="button" class="ghost" onclick={applyBriefWatchlist} disabled={briefBusy}>
+              Apply
+            </button>
+            <button type="button" class="ghost" onclick={regenerateBriefing} disabled={briefBusy}>
+              Regenerate
+            </button>
+          </div>
+
+          {#if briefStatus === "error" && !briefTurn}
+            <div class="shared-empty">
+              <p class="shared-hint">Could not build the briefing: {briefError ?? "request failed"}.</p>
+              <button
+                type="button"
+                class="ask-button"
+                onclick={() => requestBriefing(briefWatchlist, false)}
+              >
+                Try again →
+              </button>
+            </div>
+          {:else if briefTurn && briefing && briefStatus === "ready"}
+            <div class="brief-actions">
+              <button type="button" class="ask-button" onclick={openBriefFork} disabled={briefBusy}>
+                Ask a follow-up →
+              </button>
+              <button type="button" class="ghost" onclick={copyBriefLink} disabled={briefBusy}>
+                {briefLinkCopied ? "Link copied ✓" : "Copy live link"}
+              </button>
+              <span class="shared-hint">
+                {briefBusy
+                  ? "Updating the briefing…"
+                  : `${briefing.cached ? "Today's saved brief" : "Freshly generated"} · watchlist ${briefing.watchlist.join(", ")}`}
+              </span>
+            </div>
+            {#if briefError}
+              <p class="shared-hint brief-error">{briefError}</p>
+            {/if}
+            <div class="shared-screen" class:brief-dim={briefBusy}>
+              <TurnView
+                turn={briefTurn}
+                onErrors={handleBriefErrors}
+                sharedLabel="Morning briefing"
+              />
+            </div>
+          {:else}
+            <div class="brief-loading">
+              <div class="shared-skeleton" aria-hidden="true"></div>
+              <p class="shared-hint">Building your morning briefing…</p>
             </div>
           {/if}
         </section>
@@ -582,6 +786,109 @@
   .ghost:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  .link-button {
+    display: inline-flex;
+    align-items: center;
+    text-decoration: none;
+  }
+
+  /* Morning briefing (/brief) */
+  .brief-stage {
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 18px 0 48px;
+  }
+
+  .brief-stage .kicker {
+    margin-bottom: 12px;
+  }
+
+  .brief-lede {
+    max-width: 66ch;
+    margin: 14px 0 0;
+    color: var(--rtk-muted, #8b95a3);
+    font-size: 14px;
+    line-height: 1.6;
+  }
+
+  .brief-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-top: 20px;
+  }
+
+  .brief-label {
+    color: var(--rtk-faint, #7f8a99);
+    font-family: var(--rtk-mono, ui-monospace, SFMono-Regular, monospace);
+    font-size: 9.5px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+
+  .brief-input {
+    flex: 0 1 220px;
+    min-width: 150px;
+    padding: 6px 11px;
+    border: 1px solid var(--rtk-border, #232b35);
+    border-radius: 999px;
+    outline: none;
+    background: var(--rtk-panel, #11161c);
+    color: var(--rtk-text, #e6e9ee);
+    font-family: var(--rtk-mono, ui-monospace, SFMono-Regular, monospace);
+    font-size: 11px;
+  }
+
+  .brief-input:focus {
+    border-color: rgba(212, 175, 55, 0.55);
+  }
+
+  .brief-input:disabled {
+    opacity: 0.6;
+  }
+
+  .brief-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 12px;
+    align-items: center;
+    margin: 18px 0 22px;
+  }
+
+  .brief-actions .ask-button {
+    padding: 10px 16px;
+    font-size: 13px;
+  }
+
+  .brief-actions .ghost {
+    padding: 8px 12px;
+    font-size: 11.5px;
+  }
+
+  .brief-error {
+    margin: -10px 0 14px;
+    color: var(--rtk-down, #f85149);
+  }
+
+  .brief-dim {
+    opacity: 0.55;
+    transition: opacity 0.2s ease;
+  }
+
+  .brief-loading {
+    margin-top: 22px;
+  }
+
+  .brief-loading .shared-skeleton {
+    margin-top: 0;
+  }
+
+  .brief-loading .shared-hint {
+    display: block;
+    margin-top: 10px;
   }
 
   .stage {

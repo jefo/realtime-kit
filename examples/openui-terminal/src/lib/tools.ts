@@ -200,9 +200,18 @@ export async function getRegimeMap(args: Record<string, unknown> = {}): Promise<
 }> {
   const requested = typeof args.window === "string" ? args.window : "1h";
   const window = REGIME_WINDOWS.includes(requested) ? requested : "1h";
-  const data = await getJson<RawRegimePayload>(
-    `/api/regime-map?window=${encodeURIComponent(window)}`,
-  );
+  const assets = Array.isArray(args.assets)
+    ? [
+        ...new Set(
+          args.assets
+            .filter((asset): asset is string => typeof asset === "string")
+            .map((asset) => asset.trim().toUpperCase())
+            .filter((asset) => /^[A-Z0-9]{1,15}$/.test(asset)),
+        ),
+      ].slice(0, 10)
+    : [];
+  const query = `window=${encodeURIComponent(window)}${assets.length > 0 ? `&assets=${encodeURIComponent(assets.join(","))}` : ""}`;
+  const data = await getJson<RawRegimePayload>(`/api/regime-map?${query}`);
 
   const points: RegimePoint[] = (data.points ?? []).map((point) => ({
     asset: point.asset,

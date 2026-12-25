@@ -16,11 +16,14 @@
     onErrors,
     onShare,
     shareState,
+    sharedLabel,
   }: {
     turn: Turn;
     onErrors: (errors: OpenUIError[]) => void;
     onShare?: () => void;
     shareState?: ShareState;
+    /** Tag shown for a turn that was not generated in this session. */
+    sharedLabel?: string;
   } = $props();
 
   let showSource = $state(false);
@@ -101,7 +104,7 @@
         <span class="meta-item streaming"><span class="pulse"></span>Streaming · {elapsedText}</span>
       {:else if turn.program}
         {#if turn.shared}
-          <span class="meta-item shared-tag">Shared screen</span>
+          <span class="meta-item shared-tag">{sharedLabel ?? "Shared screen"}</span>
           <span class="meta-item">live data</span>
         {:else}
           <span class="meta-item">OpenUI · {elapsedText}</span>
