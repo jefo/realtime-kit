@@ -92,6 +92,9 @@ The same server also exposes the data used by the Maximus Arena client:
 - `GET /api/liquidations` — public OKX liquidation history across 10 major
   pairs, with 1h/4h/12h/24h windows, hourly series for the chart and the latest
   100 events;
+- `GET /api/regime-map?window=15m|1h|4h` — open interest in USD aggregated
+  across Binance, Bybit, OKX and (once sampled) Hyperliquid, joined with price
+  and funding into four OI × price quadrants for the top 50 USD-M perps;
 - `GET /api/ticker?symbols=BTCUSDT,ETHUSDT` — 24h quote stats;
 - `GET /udf` — UDF history/config for TradingView-compatible charts.
 
@@ -118,12 +121,15 @@ run the `pages` workflow from the Actions tab.
 
 ### Ask the terminal: OpenUI over live data
 
-![OpenUI terminal: a question rendered as a live funding dashboard](examples/openui-terminal/docs/screenshot.png)
+![OpenUI terminal: the short-squeeze radar with the short-squeeze quadrant highlighted](examples/openui-terminal/docs/screenshot-regime.png)
 
 The same live server can also feed a **generative UI** demo. A question goes to a
-model, which streams OpenUI Lang against nine typed Svelte components; `Query()`
-tools load the numbers from the funding and liquidation endpoints above, so the
-model composes the view but never writes market values. It uses
+model, which streams OpenUI Lang against eleven typed Svelte components; `Query()`
+tools load the numbers from the funding, liquidation and open-interest regime
+endpoints above, so the model composes the view but never writes market values.
+The regime map aggregates open interest across Binance, Bybit, OKX and — once its
+own samples reach back far enough — Hyperliquid, and sorts every asset into one of
+four quadrants: new longs, short squeeze, new shorts, long flush. It uses
 `@openuidev/svelte-lang` in the browser and `@openuidev/lang-core` on the server
 for the prompt generated from the same component contracts.
 
@@ -138,13 +144,14 @@ LLM_API_KEY=sk-... LLM_MODEL=deepseek-flash bun run example:openui-server
 bun run example:openui
 # bun run example:openui:build
 
-# mini eval: 12 questions, parse / tool / latency / token checks
+# mini eval: 15 questions (funding, liquidations, regime map, follow-up),
+# parse / tool / latency / token checks
 bun run example:openui:eval --runs 2
 ```
 
-On `deepseek-flash` the current prompt passes 10/12 questions (24/26 turns
-clean); `deepseek-v4-pro` passes 12/12 but takes ~12 s per answer instead of
-~2 s. Details, limits and the eval table are in
+On `deepseek-flash` the current prompt passes 15/15 questions (32/32 turns clean
+over two runs) in ~2.2 s per answer; `deepseek-v4-pro` passes 15/15 but takes
+~13.5 s per answer. Definitions, limits and the eval table are in
 [`examples/openui-terminal/README.md`](examples/openui-terminal/README.md).
 
 ## Prior art

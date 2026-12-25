@@ -106,6 +106,30 @@ const QUESTIONS: EvalQuestion[] = [
     expectedTools: ["get_funding_matrix", "get_funding"],
   },
   {
+    id: "regime_squeeze",
+    turns: [
+      "Where are the short squeezes right now? Show assets whose price rose while open interest fell over the last hour.",
+    ],
+    expectedTools: ["get_regime_map"],
+    expectedComponents: ["RegimeScatter", "RegimeTable"],
+  },
+  {
+    id: "regime_overview",
+    turns: [
+      "Show the market regime map for the last hour: how many coins sit in each quadrant?",
+    ],
+    expectedTools: ["get_regime_map"],
+    expectedComponents: ["RegimeScatter"],
+  },
+  {
+    id: "regime_longs_4h",
+    turns: [
+      "Over the last 4 hours, where are new longs building? Rank them by open-interest growth.",
+    ],
+    expectedTools: ["get_regime_map"],
+    expectedComponents: ["RegimeScatter", "RegimeTable"],
+  },
+  {
     id: "no_data",
     turns: ["What was Bitcoin's all-time high price in 2021?"],
     expectedTools: [],
@@ -117,7 +141,12 @@ const QUESTIONS: EvalQuestion[] = [
   },
 ];
 
-const ALL_TOOLS = new Set(["get_funding", "get_funding_matrix", "get_liquidations"]);
+const ALL_TOOLS = new Set([
+  "get_funding",
+  "get_funding_matrix",
+  "get_liquidations",
+  "get_regime_map",
+]);
 const ALL_COMPONENTS = new Set([
   "Dashboard",
   "Row",
@@ -128,6 +157,8 @@ const ALL_COMPONENTS = new Set([
   "LiquidationChart",
   "LiquidationTable",
   "LiquidationSymbols",
+  "RegimeScatter",
+  "RegimeTable",
 ]);
 
 interface TurnResult {
@@ -444,8 +475,11 @@ const componentMisses = turns.filter((turn) => turn.components.missingExpected.l
 const latencies = turns.map((turn) => turn.totalMs).sort((a, b) => a - b);
 const firstTokens = turns.map((turn) => turn.firstTokenMs).filter((value): value is number => value !== null);
 const mean = (values: number[]) => (values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0);
-const percentile = (values: number[], p: number) =>
-  values.length ? values[Math.min(values.length - 1, Math.max(0, Math.ceil((p / 100) * values.length) - 1))] : 0;
+const percentile = (values: number[], p: number) => {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
+};
 const completionTokens = turns.map((turn) => turn.completionTokens).filter((value): value is number => value !== null);
 const promptTokens = turns.flatMap((turn) => (turn.promptTokens === null ? [] : [turn.promptTokens]));
 const firstTurnCompletions = results.flatMap((result) => {

@@ -32,6 +32,43 @@ export const FundingMatrixRowSchema = z.object({
   spreadPercent: z.number().nullable(),
 });
 
+export const RegimeWindowSchema = z.enum(["15m", "1h", "4h"]);
+
+export const RegimeNameSchema = z.enum([
+  "new_longs",
+  "short_squeeze",
+  "new_shorts",
+  "long_flush",
+]);
+
+export const RegimePointSchema = z.object({
+  asset: z.string(),
+  symbol: z.string(),
+  priceUsd: z.number(),
+  priceChangePercent: z.number(),
+  oiUsd: z.number(),
+  oiChangeUsd: z.number(),
+  oiChangePercent: z.number(),
+  fundingAprPercent: z.number().nullable(),
+  volume24hUsd: z.number(),
+  regime: RegimeNameSchema,
+  venueCount: z.number(),
+});
+
+export const RegimeCountsSchema = z.object({
+  new_longs: z.number(),
+  short_squeeze: z.number(),
+  new_shorts: z.number(),
+  long_flush: z.number(),
+});
+
+export const RegimeCoverageSchema = z.object({
+  binance: z.number(),
+  bybit: z.number(),
+  okx: z.number(),
+  hyperliquid: z.number(),
+});
+
 export const LiquidationPointSchema = z.object({
   time: z.number(),
   longUsd: z.number(),
@@ -59,6 +96,16 @@ export const LiquidationEventSchema = z.object({
 
 export type FundingRow = z.infer<typeof FundingRowSchema>;
 export type FundingMatrixRow = z.infer<typeof FundingMatrixRowSchema>;
+export type RegimePoint = z.infer<typeof RegimePointSchema>;
+export type RegimeName = z.infer<typeof RegimeNameSchema>;
+export type RegimeWindowName = z.infer<typeof RegimeWindowSchema>;
+
+export const REGIME_LABELS: Record<RegimeName, string> = {
+  new_longs: "New longs",
+  short_squeeze: "Short squeeze",
+  new_shorts: "New shorts",
+  long_flush: "Long flush",
+};
 export type LiquidationPoint = z.infer<typeof LiquidationPointSchema>;
 export type LiquidationSymbol = z.infer<typeof LiquidationSymbolSchema>;
 export type LiquidationEvent = z.infer<typeof LiquidationEventSchema>;
@@ -100,6 +147,17 @@ export const LiquidationTableSchema = z.object({
 
 export const LiquidationSymbolsSchema = z.object({
   rows: z.array(LiquidationSymbolSchema),
+  title: z.string().optional(),
+});
+
+export const RegimeScatterSchema = z.object({
+  points: z.array(RegimePointSchema),
+  title: z.string().optional(),
+  highlight: RegimeNameSchema.optional(),
+});
+
+export const RegimeTableSchema = z.object({
+  rows: z.array(RegimePointSchema),
   title: z.string().optional(),
 });
 
@@ -149,6 +207,16 @@ export const componentContracts = {
     props: LiquidationSymbolsSchema,
     description:
       "Table of liquidations grouped by asset with long/short split and long share. Pass liq.topSymbols from Query('get_liquidations'). title is an optional caption.",
+  },
+  RegimeScatter: {
+    props: RegimeScatterSchema,
+    description:
+      "Bubble map of the OI × price regime: X = price change percent (right = up), Y = open-interest change percent (up = positive), bubble size = 24h volume, colour = annualized funding APR. Quadrants: new_longs (price up, OI up), short_squeeze (price up, OI down — bottom-right), new_shorts (price down, OI up), long_flush (price down, OI down). Pass the unfiltered regime.points from Query('get_regime_map'). title is an optional caption; highlight is an optional regime name that dims the other quadrants and labels the leaders.",
+  },
+  RegimeTable: {
+    props: RegimeTableSchema,
+    description:
+      "Sortable table of regime points: asset, price change, OI change, aggregated OI, funding APR, 24h volume and regime tag. Pass any subset of points, e.g. the filtered + sorted quadrant list. title is an optional caption.",
   },
   Row: {
     props: RowSchema,
@@ -296,6 +364,62 @@ export const toolSchemas = {
       },
     },
   },
+  get_regime_map: {
+    name: "get_regime_map",
+    description:
+      "Open-interest × price regime map for the top-volume Binance USD-M perpetuals (about 50 assets). For each asset over the chosen lookback window: priceChangePercent is the % change in Binance mark price; oiChangePercent is the % change in open interest in USD aggregated across Binance, Bybit, OKX and (once collected) Hyperliquid, using the same venues at both ends; fundingAprPercent is the open-interest-weighted annualized funding %; volume24hUsd is Binance 24h quote volume. regime is the quadrant: 'new_longs' (price up, OI up), 'short_squeeze' (price up, OI down), 'new_shorts' (price down, OI up), 'long_flush' (price down, OI down). Also returns counts per quadrant and venue coverage (how many assets include each venue). window is '15m', '1h' (default) or '4h'; points are sorted by 24h volume descending.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        window: { type: "string", enum: ["15m", "1h", "4h"] },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        window: { type: "string" },
+        generatedAt: { type: "number" },
+        thenTs: { type: "number" },
+        counts: {
+          type: "object",
+          properties: {
+            new_longs: { type: "number" },
+            short_squeeze: { type: "number" },
+            new_shorts: { type: "number" },
+            long_flush: { type: "number" },
+          },
+        },
+        coverage: {
+          type: "object",
+          properties: {
+            binance: { type: "number" },
+            bybit: { type: "number" },
+            okx: { type: "number" },
+            hyperliquid: { type: "number" },
+          },
+        },
+        points: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              asset: { type: "string" },
+              symbol: { type: "string" },
+              priceUsd: { type: "number" },
+              priceChangePercent: { type: "number" },
+              oiUsd: { type: "number" },
+              oiChangeUsd: { type: "number" },
+              oiChangePercent: { type: "number" },
+              fundingAprPercent: { type: ["number", "null"] },
+              volume24hUsd: { type: "number" },
+              regime: { type: "string", enum: ["new_longs", "short_squeeze", "new_shorts", "long_flush"] },
+              venueCount: { type: "number" },
+            },
+          },
+        },
+      },
+    },
+  },
 } satisfies Record<string, ToolSpec>;
 
 export type ToolName = keyof typeof toolSchemas;
@@ -304,7 +428,7 @@ export type ToolName = keyof typeof toolSchemas;
 // Prompt
 // ---------------------------------------------------------------------------
 
-const PREAMBLE = `You are a crypto-derivatives analyst embedded in a real-time trading terminal. You answer ONLY with an OpenUI Lang program composed from the components in this library. Use the Query() tools for every market number: never type market values as literals. Keep answers tight and terminal-dense: a Dashboard with at most three Metrics, the data view that answers the question, and an optional one-sentence Note.`;
+const PREAMBLE = `You are a crypto-derivatives analyst embedded in a real-time trading terminal. You answer ONLY with an OpenUI Lang program composed from the components in this library. Use the Query() tools for every market number: never type market values as literals. Keep answers tight and terminal-dense: a Dashboard with at most four Metrics, the data view(s) that answer the question, and an optional one-sentence Note.`;
 
 const TOOL_EXAMPLES = [
   `root = Dashboard("Binance USD-M funding", "Highest funding among top-volume perpetual pairs", [kpis, table, note])
@@ -332,6 +456,34 @@ chart = LiquidationChart(liq.series, "Hourly liquidations, long vs short")
 symbols = LiquidationSymbols(liq.topSymbols, "By asset")
 recent = LiquidationTable(liq.recent, "Latest liquidations")
 note = Note("Long liquidations are shown in red and short liquidations in green.")`,
+  `root = Dashboard("Short-squeeze radar", "Price up while open interest falls — last hour", [kpis, scatter, table, note])
+regime = Query("get_regime_map", { window: "1h" }, { counts: { new_longs: 0, short_squeeze: 0, new_shorts: 0, long_flush: 0 }, points: [] }, 30)
+squeezes = @Sort(@Filter(regime.points, "regime", "==", "short_squeeze"), "priceChangePercent", "desc")
+kpis = Row([k1, k2, k3])
+k1 = Metric("Short-squeeze candidates", @Count(squeezes), "number", "Price up, OI down, last hour")
+k2 = Metric("Strongest price move", @Max(squeezes.priceChangePercent), "percent", "Among the squeeze candidates")
+k3 = Metric("Universe", @Count(regime.points), "number", "Top-volume USD-M perps")
+scatter = RegimeScatter(regime.points, "Open interest vs price, last hour", "short_squeeze")
+table = RegimeTable(squeezes, "Short-squeeze candidates, ranked by price move")
+note = Note("Short squeeze = price rising while open interest falls (bottom-right quadrant): shorts are closing, so the move lacks new long money. Bubble size is 24h volume, colour is annualized funding.")`,
+  `root = Dashboard("Market regime map", "Top-volume perpetuals: price change vs open interest change, last hour", [kpis, scatter, note])
+regime = Query("get_regime_map", { window: "1h" }, { counts: { new_longs: 0, short_squeeze: 0, new_shorts: 0, long_flush: 0 }, points: [] }, 30)
+kpis = Row([k1, k2, k3, k4])
+k1 = Metric("New longs", regime.counts.new_longs, "number", "Price up, OI up")
+k2 = Metric("Short squeeze", regime.counts.short_squeeze, "number", "Price up, OI down")
+k3 = Metric("New shorts", regime.counts.new_shorts, "number", "Price down, OI up")
+k4 = Metric("Long flush", regime.counts.long_flush, "number", "Price down, OI down")
+scatter = RegimeScatter(regime.points, "Open interest vs price, last hour")
+note = Note("Each bubble is one asset; the quadrants separate fresh longs, short covering, fresh shorts and long liquidations.")`,
+  `root = Dashboard("Where new longs are building", "Price up and open interest up over the last 4 hours", [kpis, scatter, table])
+regime = Query("get_regime_map", { window: "4h" }, { counts: { new_longs: 0, short_squeeze: 0, new_shorts: 0, long_flush: 0 }, points: [] }, 60)
+longs = @Sort(@Filter(regime.points, "regime", "==", "new_longs"), "oiChangePercent", "desc")
+kpis = Row([k1, k2, k3])
+k1 = Metric("New-long candidates", @Count(longs), "number", "Price up, OI up, 4h")
+k2 = Metric("Largest OI build", @Max(longs.oiChangePercent), "percent", "Among new-long candidates")
+k3 = Metric("Quadrant OI", @Sum(longs.oiUsd), "usd_compact", "Aggregated open interest")
+scatter = RegimeScatter(regime.points, "Open interest vs price, last 4 hours", "new_longs")
+table = RegimeTable(longs, "New longs, ranked by OI growth")`,
 ];
 
 export const promptOptions: PromptOptions = {
@@ -341,8 +493,9 @@ export const promptOptions: PromptOptions = {
   additionalRules: [
     "Every market number must come from a Query() result or be computed from it with operators and @-functions. Never write a mock, example or made-up price, funding rate or liquidation value, even if the user asks for data no tool provides — explain the gap in a Note instead.",
     "Define root first, then the statements it reaches; every statement except root must be referenced.",
-    "Every block you create (Row, tables, chart, Note) must be listed in a parent's children array, including a Note written after root. Statements not reachable from root are silently dropped.",
+    "Every block you create (Row, RegimeScatter, tables, chart, Note) must be listed in a parent's children array, including a Note written after root. Statements not reachable from root are silently dropped.",
     "Only the components in this library exist. Never use form controls, selects, buttons, tabs or extra layout cards (no FormControl, Select, SelectItem, Button, Card, Input).",
+    "Regime questions: call get_regime_map once with the requested window (default '1h'). Pass the unfiltered regime.points to RegimeScatter with highlight set to the quadrant being discussed, and pass a filtered, sorted list to RegimeTable. Wording map: 'short squeeze / shorts covering / squeezing' → 'short_squeeze'; 'new longs / longs building / fresh money' → 'new_longs'; 'new shorts / shorts building' → 'new_shorts'; 'long flush / longs flushed / long liquidation' → 'long_flush'. Quadrants on the scatter: X is price change (right = up), Y is OI change (up = positive); short squeeze is bottom-right (price ↑, OI ↓).",
     "If the question cannot be answered with the tools, return a Dashboard whose only child is one Note that explains what data is missing. Do not show unrelated live widgets as a substitute.",
     "When the user names an asset, venue or time window, apply it in the Query arguments or with @Filter / @Sort so every widget respects that scope.",
     "Do not use markdown, code fences or prose outside the program.",

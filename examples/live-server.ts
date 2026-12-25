@@ -9,6 +9,8 @@ import {
   SubscriptionGateway,
 } from "@rtkit/subscriptions";
 import { BinanceProvider, createUdfHandler } from "@rtkit/udf-datafeed";
+import { RegimeCollector } from "./regime/collector";
+import { isRegimeWindow } from "./regime/regime";
 
 const PORT = Number(process.env.PORT ?? 8791);
 const MARKET = process.env.MARKET === "futures" ? "futures" : "spot";
@@ -1343,9 +1345,13 @@ async function staticResponse(pathname: string): Promise<Response> {
   );
 }
 
+const regimeCollector = new RegimeCollector();
 startLiquidationStreams();
 void refreshLiquidations().catch((error) => {
   console.error("[live] initial liquidation refresh failed", error);
+});
+void regimeCollector.start().catch((error) => {
+  console.error("[regime] collector failed to start", error);
 });
 
 const server = Bun.serve({
@@ -1406,6 +1412,32 @@ const server = Bun.serve({
         return await liquidationsResponse();
       }
 
+      if (url.pathname === "/api/regime-map") {
+        const requested = url.searchParams.get("window") ?? "1h";
+        if (!isRegimeWindow(requested)) {
+          return json({ error: "window must be one of: 15m, 1h, 4h" }, 400);
+        }
+        try {
+          await regimeCollector.ready();
+        } catch (error) {
+          return json(
+            { error: error instanceof Error ? error.message : String(error) },
+            503,
+          );
+        }
+        const snapshot = regimeCollector.getSnapshot(requested);
+        if (snapshot.points.length === 0) {
+          return json(
+            {
+              error: "Regime data is warming up: no comparable points yet",
+              ...snapshot,
+            },
+            503,
+          );
+        }
+        return json(snapshot);
+      }
+
       return await staticResponse(url.pathname);
     } catch (error) {
       console.error("[live] request failed", error);
@@ -1419,6 +1451,7 @@ const server = Bun.serve({
 
 async function shutdown(): Promise<void> {
   console.log("\nshutting down...");
+  regimeCollector.stop();
   await hub.stop();
   await gateway.stop();
   await server.stop(true);
@@ -1441,6 +1474,7 @@ console.log(
 console.log(`Funding:       http://localhost:${PORT}/api/funding`);
 console.log(`Funding matrix:http://localhost:${PORT}/api/funding-matrix`);
 console.log(`Liquidations:  http://localhost:${PORT}/api/liquidations`);
+console.log(`Regime map:    http://localhost:${PORT}/api/regime-map?window=1h`);
 console.log(`SSE gateway:   http://localhost:${PORT}/rt`);
 console.log(`UDF datafeed:  http://localhost:${PORT}/udf`);
 console.log("");

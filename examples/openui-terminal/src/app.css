@@ -54,6 +54,36 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
+.gen-funding-pos {
+  color: #e0a43a !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.gen-funding-neg {
+  color: #4a8fe0 !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.gen-regime-new_longs {
+  color: var(--rtk-up, #3fb950);
+  font-weight: 600;
+}
+
+.gen-regime-short_squeeze {
+  color: var(--rtk-accent, #d4af37);
+  font-weight: 600;
+}
+
+.gen-regime-new_shorts {
+  color: var(--rtk-down, #f85149);
+  font-weight: 600;
+}
+
+.gen-regime-long_flush {
+  color: var(--rtk-muted, #8b95a3);
+  font-weight: 600;
+}
+
 .gen-block {
   min-width: 0;
   overflow: hidden;

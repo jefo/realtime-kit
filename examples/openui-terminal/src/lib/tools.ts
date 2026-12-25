@@ -4,6 +4,7 @@ import type {
   LiquidationEvent,
   LiquidationPoint,
   LiquidationSymbol,
+  RegimePoint,
 } from "./contracts";
 
 /**
@@ -168,6 +169,75 @@ export async function getLiquidations(args: Record<string, unknown> = {}): Promi
   };
 }
 
+type RawRegimePayload = {
+  window?: string;
+  generatedAt?: number;
+  thenTs?: number;
+  counts?: {
+    new_longs?: number;
+    short_squeeze?: number;
+    new_shorts?: number;
+    long_flush?: number;
+  };
+  coverage?: {
+    binance?: number;
+    bybit?: number;
+    okx?: number;
+    hyperliquid?: number;
+  };
+  points?: Array<Omit<RegimePoint, "venueCount"> & { venueCount?: number; venues?: string[] }>;
+};
+
+const REGIME_WINDOWS = ["15m", "1h", "4h"];
+
+export async function getRegimeMap(args: Record<string, unknown> = {}): Promise<{
+  window: string;
+  generatedAt: number;
+  thenTs: number;
+  counts: { new_longs: number; short_squeeze: number; new_shorts: number; long_flush: number };
+  coverage: { binance: number; bybit: number; okx: number; hyperliquid: number };
+  points: RegimePoint[];
+}> {
+  const requested = typeof args.window === "string" ? args.window : "1h";
+  const window = REGIME_WINDOWS.includes(requested) ? requested : "1h";
+  const data = await getJson<RawRegimePayload>(
+    `/api/regime-map?window=${encodeURIComponent(window)}`,
+  );
+
+  const points: RegimePoint[] = (data.points ?? []).map((point) => ({
+    asset: point.asset,
+    symbol: point.symbol,
+    priceUsd: point.priceUsd,
+    priceChangePercent: point.priceChangePercent,
+    oiUsd: point.oiUsd,
+    oiChangeUsd: point.oiChangeUsd,
+    oiChangePercent: point.oiChangePercent,
+    fundingAprPercent: point.fundingAprPercent ?? null,
+    volume24hUsd: point.volume24hUsd,
+    regime: point.regime,
+    venueCount: point.venueCount ?? point.venues?.length ?? 0,
+  }));
+
+  return {
+    window: data.window ?? window,
+    generatedAt: data.generatedAt ?? Date.now(),
+    thenTs: data.thenTs ?? 0,
+    counts: {
+      new_longs: data.counts?.new_longs ?? 0,
+      short_squeeze: data.counts?.short_squeeze ?? 0,
+      new_shorts: data.counts?.new_shorts ?? 0,
+      long_flush: data.counts?.long_flush ?? 0,
+    },
+    coverage: {
+      binance: data.coverage?.binance ?? 0,
+      bybit: data.coverage?.bybit ?? 0,
+      okx: data.coverage?.okx ?? 0,
+      hyperliquid: data.coverage?.hyperliquid ?? 0,
+    },
+    points,
+  };
+}
+
 /** The object passed to `<RendererRoot toolProvider={...} />`. */
 export const toolProvider: Record<
   string,
@@ -176,6 +246,12 @@ export const toolProvider: Record<
   get_funding: getFunding,
   get_funding_matrix: getFundingMatrix,
   get_liquidations: getLiquidations,
+  get_regime_map: getRegimeMap,
 };
 
-export const TOOL_NAMES = ["get_funding", "get_funding_matrix", "get_liquidations"] as const;
+export const TOOL_NAMES = [
+  "get_funding",
+  "get_funding_matrix",
+  "get_liquidations",
+  "get_regime_map",
+] as const;

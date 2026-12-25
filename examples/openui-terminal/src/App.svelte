@@ -8,6 +8,11 @@
 
   const SUGGESTIONS = [
     {
+      label: "Where are the short squeezes right now?",
+      question:
+        "Where are the short squeezes right now? Show the market regime map for the last hour with the assets whose price rose while open interest fell.",
+    },
+    {
       label: "Where is funding richest right now?",
       question:
         "Where is funding richest right now? Show the highest-funding perpetual pairs with a table and the key numbers.",
@@ -173,9 +178,9 @@
           <p class="kicker">Realtime Kit × OpenUI</p>
           <h1>Ask in words.<br />Get a live terminal.</h1>
           <p class="lede">
-            A model composes this view from nine Svelte components as OpenUI Lang streams in.
+            A model composes this view from eleven Svelte components as OpenUI Lang streams in.
             Every number is fetched by <code>Query()</code> tools from Realtime Kit — funding,
-            venue spreads, liquidations — never typed by the model.
+            open-interest regimes, venue spreads, liquidations — never typed by the model.
           </p>
 
           <div class="suggestions">

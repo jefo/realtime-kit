@@ -1,22 +1,24 @@
 # Ask the terminal — OpenUI over live data
 
-Ask a question about perpetual funding or liquidations; a model answers with a
-working terminal view instead of prose. This is a spike that pairs
+Ask where leverage is building or where the crowd is offside; a model answers
+with a working terminal view instead of prose. This example pairs
 [OpenUI](https://github.com/thesysdev/openui) with real Realtime Kit data:
 
 - The model streams **OpenUI Lang** — a compact, line-oriented UI language — not
   JavaScript, JSX or HTML. It is rendered progressively as tokens arrive.
-- The view is built from nine Svelte 5 components wrapping `@rtkit/terminal-kit`
-  tables and metrics plus one liquidation chart. `@openuidev/svelte-lang` renders
-  a model program against this typed library.
+- The view is built from **eleven Svelte 5 components** wrapping
+  `@rtkit/terminal-kit` tables and metrics, a liquidation chart and an
+  open-interest × price **regime map**. `@openuidev/svelte-lang` renders a model
+  program against this typed library.
 - **Numbers never come from the model.** It picks a `Query()` tool, arguments,
   layout and derived KPIs; the browser tool provider fetches live data from
-  `/api/funding`, `/api/funding-matrix` and `/api/liquidations`. Queries refresh
-  on an interval while the view stays open.
+  `/api/funding`, `/api/funding-matrix`, `/api/liquidations` and
+  `/api/regime-map`. Queries refresh on an interval while the view stays open.
 
-![OpenUI terminal answering a funding question](docs/screenshot.png)
+![Short-squeeze radar: the regime map highlights the short-squeeze quadrant](docs/screenshot-regime.png)
 
-More: [liquidations answer](docs/screenshot-liquidations.png).
+More: [funding answer](docs/screenshot.png) ·
+[liquidations answer](docs/screenshot-liquidations.png).
 
 ## How it works
 
@@ -24,32 +26,36 @@ More: [liquidations answer](docs/screenshot-liquidations.png).
  question ──► POST /api/ask ──► LLM (OpenAI-compatible chat completions, streamed)
                                      │
                                      ▼  OpenUI Lang
-                     @openuidev/svelte-lang <Renderer> ──► nine Svelte components
+                     @openuidev/svelte-lang <Renderer> ──► eleven Svelte components
                                      ▲
                Query() tools ◄── /api/* proxy ◄── examples/live-server.ts (Realtime Kit)
 ```
 
 1. `src/lib/contracts.ts` is the single source of truth: Zod prop schemas and
    descriptions for the components, JSON Schemas for the tools, prompt options
-   and three valid examples. It has no Svelte or DOM imports.
+   and six valid examples. It has no Svelte or DOM imports.
 2. The browser library (`src/lib/openui.ts`) is built from those contracts with
    `@openuidev/svelte-lang`. The server prompt (`src/lib/prompt.ts`) is generated
    from the same contracts with `@openuidev/lang-core`, so the model is taught
-   exactly what the renderer can draw. Regenerate nothing; both read one file.
+   exactly what the renderer can draw. Both read one file; nothing is generated
+   by hand or checked in twice.
 3. `server.ts` (Bun) streams `/api/ask` from the model, proxies `/api/*` and
    `/rt/*` to the Realtime Kit live server, and serves the built SPA from `dist/`.
 4. `src/lib/tools.ts` is the `toolProvider` used by `Query()`:
 
 | Tool | Reads | Returns |
 |---|---|---|
-| `get_funding` | `/api/funding` | rows for top-volume Binance USD-M pairs, sorted by funding or volume |
+| `get_funding` | `/api/funding` | top-volume Binance USD-M pairs, sorted by funding or volume |
 | `get_funding_matrix` | `/api/funding-matrix` | per-asset 8h funding on Binance / OKX / Bybit and the max−min spread |
-| `get_liquidations` | `/api/liquidations` | USD totals, up to 24 hourly long/short buckets, per-asset breakdown, latest events for a window (`h1`–`h24`) |
+| `get_liquidations` | `/api/liquidations` | USD totals, hourly long/short buckets, per-asset breakdown, latest events for `h1`–`h24` |
+| `get_regime_map` | `/api/regime-map` | top-volume perps as price Δ% × OI Δ% bubbles per quadrant, counts and venue coverage for `15m`, `1h`, `4h` |
 
 | Component | Draws |
 |---|---|
 | `Dashboard`, `Row` | root panel and responsive KPI row |
 | `Metric` | KPI tile (`usd_compact`, `usd`, `percent`, `number`, `text`) |
+| `RegimeScatter` | bubble map: price Δ% × OI Δ%, sqrt axes, volume-sized bubbles, funding-coloured, quadrant highlight |
+| `RegimeTable` | sortable regime rows: price Δ, OI Δ, OI USD, funding APR, volume, regime tag |
 | `FundingTable`, `FundingMatrixTable` | sortable `DataTable`s |
 | `LiquidationChart` | stacked hourly long/short bars (no chart library) |
 | `LiquidationSymbols`, `LiquidationTable` | per-asset and per-event tables |
@@ -60,17 +66,70 @@ model, `parsed clean` / issue count, a collapsible diagnostics list and the raw
 OpenUI Lang. If the Realtime Kit server is down, the answer is replaced by a
 "Live data unavailable" state with a retry button instead of zeros.
 
+## Regime map
+
+`GET /api/regime-map?window=15m|1h|4h` is served by `examples/live-server.ts`
+from `examples/regime/` (`regime.ts` pure classification, `collector.ts` data
+collection). It answers one question: over the window, did price and aggregate
+open interest rise or fall, and on which side?
+
+| Quadrant | Price | Open interest | Meaning |
+|---|---|---|---|
+| `new_longs` | ↑ | ↑ | fresh leveraged long exposure |
+| `short_squeeze` | ↑ | ↓ | shorts closing; move lacks new long money |
+| `new_shorts` | ↓ | ↑ | fresh short exposure |
+| `long_flush` | ↓ | ↓ | longs closing / liquidated |
+
+Definitions:
+
+- **Universe:** top 50 Binance USD-M perpetuals by 24h quote volume at server
+  start (`REGIME_UNIVERSE`), refreshed every 10 min.
+- **Price change:** Binance mark price now versus the close of the 1-minute
+  candle ending at the target bucket — the nearest 5-minute boundary to
+  `now − window`.
+- **OI change, USD:** summed over the venues that have both a live value and a
+  value at the target bucket for that asset (the same set at both ends):
+  - **Binance** — `openInterestHist` 5m + live `openInterest` × mark price;
+  - **Bybit** — `open-interest` 5min in base units × bucket price + live tickers
+    `openInterestValue`;
+  - **OKX** — rubik `open-interest-volume` 5m for the coin (all OKX perpetual
+    contracts); rate-limited, so it loads in the background for ~30–40 s after
+    start and fills in progressively;
+  - **Hyperliquid** — no public OI history, so the collector keeps its own 30 s
+    samples of `metaAndAssetCtxs` for five hours and compares against the sample
+    closest to the target bucket (±90 s). It joins a window once sampling reaches
+    back that far: the 15m window after ~15 min of uptime, 1h after an hour, 4h
+    after four hours.
+- **Funding APR:** open-interest-weighted annualized funding % — Binance per
+  `fundingInfo` interval (default 8h), Bybit `fundingIntervalHour`, OKX
+  `fundingTime → nextFundingTime`, Hyperliquid hourly.
+- **Coverage** in the response says how many of the 50 assets include each venue;
+  an asset is included only if it has at least Binance OI at both ends.
+
+The scatter uses a signed square-root scale on both axes (heavy-tailed % moves
+otherwise collapse every other bubble into the centre) and colour-clamps funding
+APR at ±50% for the gradient. Ranking, counts and the table always use raw
+values. The collector starts in ~7 s (live + Binance/Bybit history); the first
+`/api/regime-map` call waits for that pass.
+
+```bash
+curl 'http://localhost:8791/api/regime-map?window=1h'
+```
+
+Collector env: `REGIME_UNIVERSE` (50), `REGIME_LIVE_MS` (30000),
+`REGIME_HISTORY_MS` (150000), `REGIME_UNIVERSE_REFRESH_MS` (600000).
+
 ## Run
 
 ```bash
-# terminal 1 — live data (Realtime Kit API + SSE), http://localhost:8791
+# terminal 1 — live data (Realtime Kit API + SSE + regime collector), :8791
 bun run example:live-server
 
-# terminal 2 — OpenUI server, http://localhost:8792
+# terminal 2 — OpenUI server, :8792
 # any OpenAI-compatible chat completions endpoint; no key is needed for market data
 LLM_API_KEY=sk-... LLM_MODEL=deepseek-flash bun run example:openui-server
 
-# dev UI with HMR on http://localhost:5192 (proxies /api to :8792)
+# dev UI with HMR on :5192 (proxies /api to :8792)
 bun run example:openui
 
 # or serve the production build from the OpenUI server: http://localhost:8792
@@ -90,42 +149,40 @@ Server environment:
 
 ## Eval
 
-`scripts/eval.ts` sends 12 questions (13 turns, including one follow-up) straight
-to the model with the generated system prompt, streams OpenUI Lang back and
-checks it with the same library schema the browser uses. It reports parse
-errors, orphaned/unresolved statements, tool and component coverage, latency and
-token usage. It needs the same `LLM_API_KEY`:
+`scripts/eval.ts` sends 15 questions (16 turns, including one follow-up and
+three regime-map questions) straight to the model with the generated system
+prompt, streams OpenUI Lang back and checks it with the same library schema the
+browser uses. It reports parse errors, orphaned/unresolved statements, tool and
+component coverage, latency and token usage. It needs the same `LLM_API_KEY`:
 
 ```bash
 bun run example:openui:eval --runs 2
 bun run example:openui:eval --model deepseek-v4-pro --runs 1 --out /tmp/openui-eval.json
-bun run example:openui:eval --only funding_top,liq_24h
+bun run example:openui:eval --only regime_squeeze,liq_24h
 ```
 
 What "passed" means: the program has a root, no parser errors, no unresolved or
 orphaned statements, calls only allowed tools without `Mutation()`, and uses the
 tools expected for the question. Expected components are reported separately.
 
-Results on 2026-12-25 (public exchange data, `temperature=0.2`, prompt ≈ 5.4k tokens):
+Results on 2026-12-25 (public exchange data, `temperature=0.2`, prompt context
+≈ 7.3k tokens including history; eval calls the model directly with the 27k-char
+system prompt):
 
 | Model | Runs | Questions passed | Clean turns | Tools / components hit | Mean total | p95 total | Mean first token |
 |---|---|---|---|---|---|---|---|
-| `deepseek-flash` | 2 | 10 / 12 | 24 / 26 | 26 / 26, 26 / 26 | 2.0 s | 4.5 s | 1.4 s |
-| `deepseek-v4-pro` | 1 | 12 / 12 | 13 / 13 | 13 / 13, 13 / 13 | 12.0 s | 34.7 s | 10.7 s |
+| `deepseek-flash` | 2 | 15 / 15 | 32 / 32 | 32 / 32, 32 / 32 | 2.2 s | 7.0 s | 1.4 s |
+| `deepseek-v4-pro` | 1 | 15 / 15 | 16 / 16 | 16 / 16, 16 / 16 | 13.5 s | 33.6 s | 12.1 s |
 
-The two remaining `flash` failures were rendering-level slips, not fabricated
-data or invented components: one run left two helper statements
-(`top`, `widest`) unreferenced, and one run stopped one character before
-closing the `Note(...)` call. `v4-pro` is clean but spends seconds reasoning
-before the first token.
-
-An earlier revision of the prompt passed 8/12 on `flash`. It was not teaching
-that unreachable blocks are dropped, so three turns created a `note` that was
-never listed in `Dashboard(...)`; one turn invented `FormControl` / `Select`
-for an interactive filter; and one turn ran out of its 1,800-token budget while
-reasoning. The fixes live in `src/lib/contracts.ts`: valid examples that
-reference every block, rules that only listed components exist and that
-unanswerable questions get a `Note`-only dashboard, and a 4,096-token default.
+An earlier revision of the prompt (three tools, nine components) passed 8/12 on
+`flash`. It was not teaching that unreachable blocks are dropped, so some turns
+created a `note` that was never listed in `Dashboard(...)`; one turn invented
+`FormControl` / `Select` for an interactive filter; and one ran out of its
+1,800-token budget while reasoning. The fixes live in `src/lib/contracts.ts`:
+valid examples that reference every block, rules that only listed components
+exist and that unanswerable questions get a `Note`-only dashboard, and a
+4,096-token default. The regime-map additions then passed their first eval
+without prompt tuning.
 
 ## What works and what to know
 
@@ -133,6 +190,11 @@ unanswerable questions get a `Note`-only dashboard, and a 4,096-token default.
   never enter the conversation; the model only sees its earlier programs as
   follow-up context. That also means follow-ups are answered from programs, not
   from remembered numbers.
+- **Regime coverage is explicit.** OKX history loads in the background after
+  start (~30–40 s on this network because of its 5 requests / 2 s limit) and
+  Hyperliquid joins only once its in-memory 5-minute buckets reach back far
+  enough. The API reports `coverage` per venue rather than pretending all four
+  are always present; early requests simply aggregate fewer venues.
 - **Model choice matters.** `deepseek-flash` occasionally emits reasoning tokens
   before its answer (observed 6 s+ first token and one run with no visible output
   before `max_tokens` was raised). For an interactive terminal, prefer a fast
@@ -140,10 +202,10 @@ unanswerable questions get a `Note`-only dashboard, and a 4,096-token default.
 - **The schema is the guardrail.** The renderer receives an allow-listed component
   library and Zod props; an invalid program is reported, not executed. Unknown
   components only remove the smallest broken piece.
-- **No interactive controls yet.** Windows (`h1`–`h24`) and sorting are arguments
-  the model picks; tables sort in place. Live filters via `$variables` +
-  `Query()` re-fetch are the natural next step and are supported by OpenUI Lang,
-  but are deliberately left out of this spike.
+- **No interactive controls yet.** Windows (`h1`–`h24`, `15m`–`4h`) and sorting
+  are arguments the model picks; tables sort in place. Live filters via
+  `$variables` + `Query()` re-fetch are the natural next step and are supported
+  by OpenUI Lang, but are deliberately left out of this example.
 - **Peer version.** `@openuidev/svelte-lang@1.3.2` needs `svelte ^5.50.3`; this
   repo uses 5.59.1.
 
@@ -154,8 +216,10 @@ unanswerable questions get a `Note`-only dashboard, and a 4,096-token default.
   diagnostics, raw OpenUI Lang.
 - `src/lib/contracts.ts`, `src/lib/openui.ts`, `src/lib/prompt.ts` — components,
   tools and prompt from one set of contracts.
-- `src/lib/components/` — the nine Svelte components.
+- `src/lib/components/` — the eleven Svelte components.
 - `src/lib/tools.ts`, `src/lib/format.ts` — Query tools and value formatting.
 - `server.ts` — model streaming, RTK proxy, static serving.
+- `examples/regime/` (in `examples/`) — pure regime classification, collector
+  and unit tests, used by `examples/live-server.ts`.
 - `scripts/eval.ts`, `tests/contracts.test.ts` — mini eval and contract tests.
 - `docs/` — screenshots.

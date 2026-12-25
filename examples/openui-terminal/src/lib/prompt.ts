@@ -57,6 +57,18 @@ const promptLibrary = createLibrary({
       component: null,
     }),
     defineComponent({
+      name: "RegimeScatter",
+      description: componentContracts.RegimeScatter.description,
+      props: componentContracts.RegimeScatter.props,
+      component: null,
+    }),
+    defineComponent({
+      name: "RegimeTable",
+      description: componentContracts.RegimeTable.description,
+      props: componentContracts.RegimeTable.props,
+      component: null,
+    }),
+    defineComponent({
       name: "Row",
       description: componentContracts.Row.description,
       props: componentContracts.Row.props,

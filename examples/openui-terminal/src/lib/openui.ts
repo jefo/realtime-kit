@@ -9,6 +9,8 @@ import {
   LiquidationTableSchema,
   MetricSchema,
   NoteSchema,
+  RegimeScatterSchema,
+  RegimeTableSchema,
   RowSchema,
 } from "./contracts";
 import Dashboard from "./components/Dashboard.svelte";
@@ -19,6 +21,8 @@ import LiquidationSymbols from "./components/LiquidationSymbols.svelte";
 import LiquidationTable from "./components/LiquidationTable.svelte";
 import Metric from "./components/Metric.svelte";
 import Note from "./components/Note.svelte";
+import RegimeScatter from "./components/RegimeScatter.svelte";
+import RegimeTable from "./components/RegimeTable.svelte";
 import Row from "./components/Row.svelte";
 
 /**
@@ -72,6 +76,18 @@ export const library = createLibrary({
       description: componentContracts.LiquidationSymbols.description,
       props: LiquidationSymbolsSchema,
       component: LiquidationSymbols,
+    }),
+    defineComponent({
+      name: "RegimeScatter",
+      description: componentContracts.RegimeScatter.description,
+      props: RegimeScatterSchema,
+      component: RegimeScatter,
+    }),
+    defineComponent({
+      name: "RegimeTable",
+      description: componentContracts.RegimeTable.description,
+      props: RegimeTableSchema,
+      component: RegimeTable,
     }),
     defineComponent({
       name: "Row",
