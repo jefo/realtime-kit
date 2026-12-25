@@ -157,6 +157,9 @@ bun run example:openui
 bun run example:openui:eval --runs 2
 ```
 
+Per-feature limits are listed concisely in
+[`examples/openui-terminal/README.md`](examples/openui-terminal/README.md#limits-by-feature).
+
 On `deepseek-flash` with thinking disabled the current prompt passes 14/15
 questions (30/32 turns clean over two runs) in ~1.3 s per answer; the one
 recurring miss is an unused helper in the BTC/ETH matrix question. With thinking

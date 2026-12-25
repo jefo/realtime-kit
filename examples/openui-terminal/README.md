@@ -367,48 +367,43 @@ exist and that unanswerable questions get a `Note`-only dashboard, and a
 4,096-token default. The regime-map additions passed their first eval without
 prompt tuning.
 
-## What works and what to know
+## Limits by feature
 
-- **Data stays out of the prompt.** `Query()` results live in the browser and
-  never enter the conversation; the model only sees its earlier programs as
-  follow-up context. That also means follow-ups are answered from programs, not
-  from remembered numbers.
-- **Regime coverage is explicit.** OKX history loads in the background after
-  start (~30–40 s on this network because of its 5 requests / 2 s limit) and
-  Hyperliquid joins only once the collector's own 30 s samples reach back far
-  enough. The API reports `coverage` per venue rather than pretending all four
-  are always present; early requests simply aggregate fewer venues.
-- **Thinking is off by default.** Both the server and the eval send
-  `{"thinking": {"type": "disabled"}}` for DeepSeek; set `LLM_THINKING=enabled`
-  to compare. Reasoning models can spend seconds and tokens before visible
-  output, so tests stay on `deepseek-flash` with thinking disabled for now.
-- **The schema is the guardrail.** The renderer receives an allow-listed component
-  library and Zod props; an invalid program is reported, not executed. Unknown
-  components only remove the smallest broken piece.
-- **No interactive controls yet.** Windows (`h1`–`h24`, `15m`–`4h`) and sorting
-  are arguments the model picks; tables sort in place. Live filters via
-  `$variables` + `Query()` re-fetch are the natural next step and are supported
-  by OpenUI Lang, but are deliberately left out of this example.
-- **Sharing is a live document, not a snapshot.** A shared link re-runs the
-  stored program against live data; numbers will differ from what the author
-  saw. Programs are validated on save, but there is no auth, moderation, rate
-  limiting, deletion or expiry yet — anyone with the link can view it.
-- **The briefing is cached per UTC day and watchlist.** `refresh: true` creates
-  a new share and replaces the slot; old links keep rendering their saved
-  program. The model composes from the same contracts and falls back to a
-  deterministic template, so `generator` tells you which path produced today's
-  brief. With no users/accounts yet, `brief_view`/`cta_click` measure operations
-  but not per-person next-day return.
-- **Alerts are deterministic after confirmation.** The model only turns words
-  into JSON at creation; if it returns an unclean rule the API says so and the
-  user can reword. Evaluation uses fixed metrics and operators, enforces
-  cooldown, skips paused alerts and treats missing data as "not matched".
-  Limits: the evaluator runs inside one server process (no distributed lease),
-  there is no auth or per-user ownership/rate limiting, Telegram delivery needs
-  your own bot token/chat id, and outbound-only delivery is available (no email
-  or web push yet).
-- **Peer version.** `@openuidev/svelte-lang@1.3.2` needs `svelte ^5.50.3`; this
-  repo uses 5.59.1.
+What each feature deliberately does not cover yet.
+
+### Ask the terminal
+- Needs an OpenAI-compatible model key (`/api/ask` → 503 without it). The eval is small: 14/15 questions on `deepseek-flash` with thinking off over 2 runs; when a program has an orphaned statement the piece is dropped and reported in diagnostics, never executed.
+- Data covers only the 4 Query tools: top-50 regime universe, Binance funding/matrix rows and tracked liquidation pairs. Everything else is out of scope.
+- History keeps the last 7 messages. Generated views have no interactive filters or forms; windows and sorting are model-picked, tables sort in place.
+- No auth, per-user rate limits or cost caps.
+
+### Regime map
+- Universe: top 50 Binance USD-M perps by 24h quote volume at server start, refreshed every 10 min. Other assets are absent.
+- Coverage varies: at the time of writing Binance 50, Bybit ~47, OKX ~36 (USDT swaps). OKX rubik history loads in the background for ~30–40 s after start (5 req / 2 s limit).
+- Hyperliquid has no public OI history: it joins a window only when the server's own 30 s in-memory samples reach back far enough (≈15 min uptime for 15m, 1 h for 1h, 4 h for 4h); a restart resets them.
+- `then` is the nearest 5-minute bucket to `now − window` (±2.5 min); each asset aggregates only venues that have both ends. Funding APR assumes standard intervals (`fundingInfo`/8h fallback, Bybit field, OKX schedule, HL hourly).
+- Scatter uses sqrt axes and clamps the funding colour at ±50%; metrics and tables use raw values.
+
+### Share & fork
+- Stores the OpenUI Lang program, not numbers: recipients see fresh data. Programs are re-parsed against the current library, so later component changes can break old links.
+- No auth, ownership, edit, delete, expiry, moderation or rate limit; anyone with the unlisted 12-char link can view it. Stats are aggregate counts only; forks are not stored as a graph.
+- Per-link OG meta is injected by the Bun server (`:8792`), not by the Vite dev server (`:5192`).
+
+### Morning briefing
+- One cached program per UTC day + watchlist (1–6 symbols); "morning" is UTC, not the reader's timezone. No scheduled push/email and no account sync: the watchlist lives in browser `localStorage`.
+- The brief is a program, not a snapshot — data is live; Regenerate creates a new share and leaves old links intact. Model-first with deterministic template fallback (`generator: model | template`).
+- Watchlist symbols outside the top-50 regime universe get no regime row.
+- `brief_view` counts reads; per-person next-day return cannot be measured without accounts.
+
+### Alerts
+- Only the six supported metrics, 1–4 conditions, flat `AND`/`OR` (no nesting/`NOT`), request ≤ 400 chars. Parsing by the model can misread ambiguous wording — the confirm card is the guardrail; unsupported → 422.
+- Per-asset liquidations cover only the majors tracked by `/api/liquidations`; `ALL` means those majors, not the whole market.
+- Evaluation is polled every 15 s inside one process: spikes between polls can be missed, triggers during downtime are not replayed, and there is no distributed lease.
+- No auth, ownership or rate limits. Telegram uses one server-side chat id (env), otherwise triggers stay in the local inbox; failed Telegram delivery is not retried. Inbox keeps the 25 latest triggers; deleting an alert deletes its triggers.
+
+### Stack
+- Demo, not a hosted service: one Bun process, SQLite in `data/` (gitignored), public exchange APIs without keys (can throttle or fail), no auth/SLA/monitoring.
+- Reasoning is off by default (`LLM_THINKING=disabled`); tests use `deepseek-flash` only for now. `@openuidev/svelte-lang@1.3.2` needs Svelte `^5.50.3` (repo: 5.59.1) and lacks React-only provenance/data-source hooks and observability publishing.
 
 ## Files
 
