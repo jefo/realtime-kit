@@ -1,0 +1,68 @@
+:root {
+  color-scheme: dark;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: #0b0e11;
+}
+
+body {
+  font-family: var(--rtk-font, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif);
+}
+
+button {
+  font: inherit;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+::selection {
+  background: rgba(212, 175, 55, 0.28);
+}
+
+/* Table cell classes applied through terminal-kit DataTable's cellClass. */
+.gen-pos {
+  color: var(--rtk-up, #3fb950) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.gen-neg {
+  color: var(--rtk-down, #f85149) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.gen-long {
+  color: var(--rtk-down, #f85149) !important;
+  font-weight: 600;
+}
+
+.gen-short {
+  color: var(--rtk-up, #3fb950) !important;
+  font-weight: 600;
+}
+
+.gen-spread {
+  color: var(--rtk-accent, #d4af37) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.gen-block {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--rtk-border, #232b35);
+  border-radius: var(--rtk-radius, 10px);
+  background: var(--rtk-panel, #11161c);
+}
+
+.gen-block .rtk-table-wrap {
+  border: 0;
+  border-radius: 0;
+}

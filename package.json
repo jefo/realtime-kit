@@ -19,7 +19,11 @@
     "example:terminal": "cd examples/terminal-demo && bunx vite --port 5190 --strictPort",
     "example:live-server": "bun examples/live-server.ts",
     "example:live": "cd examples/live-terminal && bunx vite --port 5191 --strictPort",
-    "example:live:build": "cd examples/live-terminal && bunx vite build"
+    "example:live:build": "cd examples/live-terminal && bunx vite build",
+    "example:openui-server": "bun examples/openui-terminal/server.ts",
+    "example:openui": "cd examples/openui-terminal && bunx vite --port 5192 --strictPort",
+    "example:openui:build": "cd examples/openui-terminal && bunx vite build",
+    "example:openui:eval": "bun examples/openui-terminal/scripts/eval.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

@@ -1,0 +1,21 @@
+import type { OpenUIError } from "@openuidev/svelte-lang";
+
+export interface Turn {
+  id: number;
+  question: string;
+  /** Raw OpenUI Lang streamed from the model. */
+  program: string;
+  streaming: boolean;
+  /** performance.now() timestamps. */
+  startedAt: number;
+  firstTokenAt: number | null;
+  finishedAt: number | null;
+  errors: OpenUIError[];
+  failure: string | null;
+  model: string | null;
+}
+
+export interface AskMessage {
+  role: "user" | "assistant";
+  content: string;
+}

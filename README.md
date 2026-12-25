@@ -116,6 +116,37 @@ The terminal demo uses mock data and has no backend. A manual Pages workflow
 builds and deploys it: enable **Settings → Pages → Source: GitHub Actions**, then
 run the `pages` workflow from the Actions tab.
 
+### Ask the terminal: OpenUI over live data
+
+![OpenUI terminal: a question rendered as a live funding dashboard](examples/openui-terminal/docs/screenshot.png)
+
+The same live server can also feed a **generative UI** demo. A question goes to a
+model, which streams OpenUI Lang against nine typed Svelte components; `Query()`
+tools load the numbers from the funding and liquidation endpoints above, so the
+model composes the view but never writes market values. It uses
+`@openuidev/svelte-lang` in the browser and `@openuidev/lang-core` on the server
+for the prompt generated from the same component contracts.
+
+```bash
+# terminal 1: live data, as above
+bun run example:live-server
+
+# terminal 2: OpenUI server on :8792 — needs an OpenAI-compatible model key
+LLM_API_KEY=sk-... LLM_MODEL=deepseek-flash bun run example:openui-server
+
+# dev UI on :5192, or build once and open http://localhost:8792
+bun run example:openui
+# bun run example:openui:build
+
+# mini eval: 12 questions, parse / tool / latency / token checks
+bun run example:openui:eval --runs 2
+```
+
+On `deepseek-flash` the current prompt passes 10/12 questions (24/26 turns
+clean); `deepseek-v4-pro` passes 12/12 but takes ~12 s per answer instead of
+~2 s. Details, limits and the eval table are in
+[`examples/openui-terminal/README.md`](examples/openui-terminal/README.md).
+
 ## Prior art
 
 This is not a replacement for the tools below; it is a different layer.
