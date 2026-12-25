@@ -8,7 +8,19 @@ import {
   normalizeWatchlist,
   type BriefingMessage,
 } from "./server/briefings";
-import { checkProgram, extractProgramTitle, truncateText } from "./server/program";
+import {
+  checkProgram,
+  extractProgramTitle,
+  truncateText,
+} from "./server/program";
+import {
+  DailyBudget,
+  RateLimiter,
+  envInt,
+  isAdmin,
+  resolveClientIp,
+  utcDay,
+} from "./server/guard";
 import { ShareStore, isShareId, type ClientShareEvent } from "./server/shares";
 
 /**
@@ -56,6 +68,29 @@ const TELEGRAM_BOT_TOKEN =
 const TELEGRAM_CHAT_ID =
   process.env.TELEGRAM_CHAT_ID ?? process.env.ALERT_TELEGRAM_CHAT_ID ?? "";
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL ?? "").replace(/\/$/, "");
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? "";
+const TRUST_PROXY = ["1", "true", "yes"].includes((process.env.TRUST_PROXY ?? "").toLowerCase());
+const LIMITS = {
+  rate: {
+    globalPerMin: envInt("RL_GLOBAL_PER_MIN", 300),
+    askPerMin: envInt("RL_ASK_PER_MIN", 6),
+    briefPerMin: envInt("RL_BRIEF_PER_MIN", 15),
+    parsePerMin: envInt("RL_PARSE_PER_MIN", 8),
+    sharesPerMin: envInt("RL_SHARES_PER_MIN", 20),
+  },
+  daily: {
+    askGlobal: envInt("LLM_ASK_MAX_PER_DAY", 200),
+    askIp: envInt("LLM_ASK_MAX_PER_IP_PER_DAY", 30),
+    briefGlobal: envInt("LLM_BRIEF_MAX_PER_DAY", 80),
+    briefIp: envInt("LLM_BRIEF_MAX_PER_IP_PER_DAY", 12),
+    parseGlobal: envInt("LLM_PARSE_MAX_PER_DAY", 120),
+    parseIp: envInt("LLM_PARSE_MAX_PER_IP_PER_DAY", 20),
+    sharesIp: envInt("SHARES_MAX_PER_IP_PER_DAY", 100),
+  },
+};
+const rateLimiter = new RateLimiter();
+const dailyBudget = new DailyBudget(SHARE_DB);
+type ModelKind = "ask" | "brief" | "parse";
 const MAX_SHARE_QUESTION_CHARS = 600;
 const MAX_SHARE_PROGRAM_CHARS = 20_000;
 const shareStore = new ShareStore(SHARE_DB);
@@ -68,6 +103,44 @@ class HttpError extends Error {
   ) {
     super(message);
   }
+}
+
+function rateLimited(message: string, retryAfterSec: number): Response {
+  const response = json({ error: message }, 429);
+  response.headers.set("retry-after", String(Math.max(1, Math.ceil(retryAfterSec))));
+  return response;
+}
+
+function enforceRate(bucket: string, ip: string, limit: number): Response | null {
+  const result = rateLimiter.hit(`${bucket}:${ip}`, limit, 60_000);
+  if (result.allowed) return null;
+  return rateLimited(
+    `Too many requests (${bucket}). Retry in ${result.retryAfterSec}s.`,
+    result.retryAfterSec,
+  );
+}
+
+/**
+ * Consumes one model-call unit from the per-IP and global daily budgets.
+ * Returns a ready-to-show message when either cap is exhausted.
+ */
+function consumeModelBudget(kind: ModelKind, ip: string): string | null {
+  const day = utcDay();
+  const limits =
+    kind === "ask"
+      ? { ip: LIMITS.daily.askIp, global: LIMITS.daily.askGlobal }
+      : kind === "brief"
+        ? { ip: LIMITS.daily.briefIp, global: LIMITS.daily.briefGlobal }
+        : { ip: LIMITS.daily.parseIp, global: LIMITS.daily.parseGlobal };
+  const perIp = dailyBudget.consume(`ip:${ip}:${kind}`, limits.ip, day);
+  if (!perIp.allowed) {
+    return `Daily ${kind} model budget for this address is exhausted (${perIp.limit}/day). It resets at 00:00 UTC.`;
+  }
+  const global = dailyBudget.consume(kind, limits.global, day);
+  if (!global.allowed) {
+    return `The pilot's daily ${kind} model budget is exhausted. It resets at 00:00 UTC — the morning briefing still works without the model.`;
+  }
+  return null;
 }
 
 type ChatRole = "user" | "assistant";
@@ -198,15 +271,23 @@ briefingManager = new BriefingManager({
   onFallback: (reason) => console.warn(`[brief] template fallback: ${reason}`),
 });
 
-async function handleBrief(request: Request): Promise<Response> {
+async function handleBrief(request: Request, ip: string): Promise<Response> {
   const body = await readJsonBody(request, 4_000);
   const input =
     body && typeof body === "object"
       ? (body as { watchlist?: unknown; refresh?: unknown })
       : {};
+  // Budget is consumed only when a new program would actually call the model;
+  // cache hits stay free. Exhaustion falls back to the deterministic template.
+  const complete = async (messages: BriefingMessage[]): Promise<string> => {
+    const exhaustion = consumeModelBudget("brief", ip);
+    if (exhaustion) throw new HttpError(429, exhaustion);
+    return await completeChat(messages);
+  };
   return json(
     await briefingManager.get(normalizeWatchlist(input.watchlist), {
       refresh: input.refresh === true,
+      complete,
     }),
   );
 }
@@ -245,7 +326,33 @@ const alertEngine = new AlertEngine({
   log: (message) => console.log(message),
 });
 
-async function handleAlertParse(request: Request): Promise<Response> {
+/** Admin summary for the pilot: funnel counters, budget usage and guard mode. */
+function opsResponse(): Response {
+  const now = Date.now();
+  const day = utcDay(now);
+  return json({
+    generatedAt: now,
+    day,
+    uptimeSec: Math.round(process.uptime()),
+    shares: shareStore.getShareFunnel(),
+    briefings: shareStore.getBriefingStats(day),
+    alerts: alertStore.getSummary(now),
+    llm: {
+      usedToday: dailyBudget.summary(day, ["ask", "brief", "parse"]),
+      limits: {
+        ask: LIMITS.daily.askGlobal,
+        brief: LIMITS.daily.briefGlobal,
+        parse: LIMITS.daily.parseGlobal,
+      },
+    },
+    guard: {
+      adminTokenSet: ADMIN_TOKEN.length > 0,
+      trustProxy: TRUST_PROXY,
+    },
+  });
+}
+
+async function handleAlertParse(request: Request, ip: string): Promise<Response> {
   if (!LLM_API_KEY) {
     return json({ error: "LLM_API_KEY is not set on the server; alerts need a model once to parse words into a rule." }, 503);
   }
@@ -255,6 +362,8 @@ async function handleAlertParse(request: Request): Promise<Response> {
   if (typeof text !== "string" || text.trim().length < 3 || text.trim().length > 400) {
     return json({ error: "text must be 3-400 characters" }, 400);
   }
+  const exhaustion = consumeModelBudget("parse", ip);
+  if (exhaustion) return json({ error: exhaustion }, 429);
   const result = await parseAlertWithModel(text.trim(), completeChat);
   if (!result.ok) {
     return json(
@@ -301,7 +410,7 @@ function alertsResponse(): Response {
   });
 }
 
-async function createShare(request: Request): Promise<Response> {
+async function createShare(request: Request, ip: string): Promise<Response> {
   const body = await readJsonBody(request, 32_000);
   const input =
     body && typeof body === "object"
@@ -330,6 +439,15 @@ async function createShare(request: Request): Promise<Response> {
   }
 
   const title = extractProgramTitle(program, question);
+  const shareBudget = dailyBudget.consume(`ip:${ip}:share`, LIMITS.daily.sharesIp);
+  if (!shareBudget.allowed) {
+    return json(
+      {
+        error: `Daily share limit for this address is reached (${shareBudget.limit}/day). It resets at 00:00 UTC.`,
+      },
+      429,
+    );
+  }
   const record = shareStore.createShare({ question, program, title });
   return json(
     { id: record.id, url: `/d/${record.id}`, title: record.title, createdAt: record.createdAt },
@@ -397,7 +515,7 @@ function extractDelta(line: string): string | null {
   }
 }
 
-async function ask(request: Request): Promise<Response> {
+async function ask(request: Request, ip: string): Promise<Response> {
   if (!LLM_API_KEY) {
     return json(
       {
@@ -411,6 +529,8 @@ async function ask(request: Request): Promise<Response> {
   const body = await request.json().catch(() => null);
   const messages = parseMessages(body);
   if (typeof messages === "string") return json({ error: messages }, 400);
+  const exhaustion = consumeModelBudget("ask", ip);
+  if (exhaustion) return json({ error: exhaustion }, 429);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS);
@@ -588,10 +708,25 @@ const server = Bun.serve({
   port: PORT,
   hostname: "0.0.0.0",
   idleTimeout: 120,
-  async fetch(request) {
+  async fetch(request, server) {
     const url = new URL(request.url);
+    const ip = resolveClientIp(request, server.requestIP(request)?.address, TRUST_PROXY);
 
     try {
+      if (url.pathname.startsWith("/api/")) {
+        const globalLimit = rateLimiter.hit(
+          `global:${ip}`,
+          LIMITS.rate.globalPerMin,
+          60_000,
+        );
+        if (!globalLimit.allowed) {
+          return rateLimited(
+            `Too many requests. Retry in ${globalLimit.retryAfterSec}s.`,
+            globalLimit.retryAfterSec,
+          );
+        }
+      }
+
       if (url.pathname === "/api/meta") {
         return json({
           model: LLM_MODEL,
@@ -601,14 +736,26 @@ const server = Bun.serve({
         });
       }
 
+      if (url.pathname === "/api/ops") {
+        if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
+        if (!isAdmin(request, ADMIN_TOKEN)) {
+          return json({ error: "Admin token required" }, 401);
+        }
+        return opsResponse();
+      }
+
       if (url.pathname === "/api/ask") {
         if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
-        return await ask(request);
+        const limited = enforceRate("ask", ip, LIMITS.rate.askPerMin);
+        if (limited) return limited;
+        return await ask(request, ip);
       }
 
       if (url.pathname === "/api/shares") {
         if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
-        return await createShare(request);
+        const limited = enforceRate("shares", ip, LIMITS.rate.sharesPerMin);
+        if (limited) return limited;
+        return await createShare(request, ip);
       }
 
       const shareApi = url.pathname.match(/^\/api\/shares\/([A-Za-z0-9_-]{8,32})(\/stats)?$/);
@@ -624,12 +771,22 @@ const server = Bun.serve({
 
       if (url.pathname === "/api/brief") {
         if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
-        return await handleBrief(request);
+        const limited = enforceRate("brief", ip, LIMITS.rate.briefPerMin);
+        if (limited) return limited;
+        return await handleBrief(request, ip);
+      }
+
+      if (url.pathname === "/api/alerts" || url.pathname.startsWith("/api/alerts/")) {
+        if (!isAdmin(request, ADMIN_TOKEN)) {
+          return json({ error: "Admin token required" }, 401);
+        }
       }
 
       if (url.pathname === "/api/alerts/parse") {
         if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
-        return await handleAlertParse(request);
+        const limited = enforceRate("parse", ip, LIMITS.rate.parsePerMin);
+        if (limited) return limited;
+        return await handleAlertParse(request, ip);
       }
 
       if (url.pathname === "/api/alerts/evaluate") {
@@ -726,6 +883,7 @@ const server = Bun.serve({
 async function shutdown(): Promise<void> {
   alertEngine.stop();
   alertStore.close();
+  dailyBudget.close();
   shareStore.close();
   await server.stop(true);
   process.exit(0);
@@ -743,5 +901,17 @@ console.log(`Briefing:        POST /api/brief → GET /brief`);
 console.log(
   `Alerts:          POST /api/alerts/parse → confirm → POST /api/alerts · eval every ${Math.round(ALERT_EVAL_MS / 1000)}s · delivery ${TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID ? "telegram" : "local inbox"}`,
 );
+console.log(
+  `Pilot guard:     admin ${ADMIN_TOKEN ? "token on" : "off (local mode)"} · per-IP limits/min: global ${LIMITS.rate.globalPerMin}, ask ${LIMITS.rate.askPerMin}, brief ${LIMITS.rate.briefPerMin}, parse ${LIMITS.rate.parsePerMin}, shares ${LIMITS.rate.sharesPerMin}`,
+);
+console.log(
+  `Daily budgets:   ask ${LIMITS.daily.askGlobal} (per IP ${LIMITS.daily.askIp}), brief ${LIMITS.daily.briefGlobal} (per IP ${LIMITS.daily.briefIp}), parse ${LIMITS.daily.parseGlobal} (per IP ${LIMITS.daily.parseIp}), shares/IP ${LIMITS.daily.sharesIp} · 0 = unlimited`,
+);
+console.log(`Ops:             GET /api/ops`);
+if (!ADMIN_TOKEN) {
+  console.warn(
+    "[pilot] ADMIN_TOKEN is not set — /api/alerts* and /api/ops are open. Set ADMIN_TOKEN before exposing this server publicly.",
+  );
+}
 console.log("Dev:  bun run example:openui   (Vite on http://localhost:5192 proxies /api here)");
 console.log("Prod: bun run example:openui:build && bun run example:openui-server");

@@ -218,6 +218,49 @@ export class ShareStore {
     };
   }
 
+  /** Funnel counters for the pilot dashboard: stored screens and event totals. */
+  getShareFunnel(): { total: number; events: Record<ShareEvent, number> } {
+    const totalRow = this.db.prepare("SELECT COUNT(*) AS count FROM shares").get() as {
+      count: number;
+    };
+    const events = Object.fromEntries(
+      SHARE_EVENTS.map((event) => [event, 0]),
+    ) as Record<ShareEvent, number>;
+    const rows = this.db
+      .prepare("SELECT event, COUNT(*) AS count FROM share_events GROUP BY event")
+      .all() as CountRow[];
+    for (const row of rows) {
+      if (row.event in events) events[row.event as ShareEvent] = row.count;
+    }
+    return { total: totalRow.count, events };
+  }
+
+  getBriefingStats(dayKey: string): {
+    total: number;
+    today: number;
+    model: number;
+    template: number;
+  } {
+    const total = (
+      this.db.prepare("SELECT COUNT(*) AS count FROM briefings").get() as { count: number }
+    ).count;
+    const today = (
+      this.db
+        .prepare("SELECT COUNT(*) AS count FROM briefings WHERE slot LIKE ?")
+        .get(`${dayKey}|%`) as { count: number }
+    ).count;
+    const rows = this.db
+      .prepare("SELECT generator, COUNT(*) AS count FROM briefings GROUP BY generator")
+      .all() as Array<{ generator: string; count: number }>;
+    let model = 0;
+    let template = 0;
+    for (const row of rows) {
+      if (row.generator === "model") model = row.count;
+      else if (row.generator === "template") template = row.count;
+    }
+    return { total, today, model, template };
+  }
+
   close(): void {
     this.db.close();
   }

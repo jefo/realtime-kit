@@ -282,6 +282,42 @@ curl -sS -X POST http://localhost:8792/api/alerts/parse \
 # → {"rule":{…},"description":"BTC OKX funding (8h) > 0.05%"}
 ```
 
+## Public pilot — release readiness
+
+Guard rails for showing the demo to real people without burning the model budget or letting anyone rewrite the alerts desk. Everything is configurable through env (`pilot.env.example`).
+
+| Layer | Behaviour |
+|---|---|
+| Per-IP rate limits (in-memory sliding window) | `/api/*` 300/min total, `/api/ask` 6/min, `/api/brief` 15/min, `/api/alerts/parse` 8/min, `POST /api/shares` 20/min. Exceeded → 429 + `Retry-After`. Client address is the socket IP; set `TRUST_PROXY=1` behind a reverse proxy to use the first `X-Forwarded-For` hop. |
+| Daily budgets (SQLite `usage`) | Model calls per UTC day: `ask` 200 (30 per IP), `brief` 80 (12 per IP), `parse` 120 (20 per IP); share creation 100 per IP. `0` disables one cap. `/api/ask` and `/api/alerts/parse` answer 429 when exhausted; a new briefing falls back to the deterministic template (`generator: "template"`) so `/brief` keeps working. Cached briefings and cached market data never consume model budget. |
+| Admin token | With `ADMIN_TOKEN` set, every `/api/alerts*` endpoint and `/api/ops` require `x-admin-token: <token>` (or `Authorization: Bearer`), compared in constant time. The `/alerts` page shows a token form and keeps it in `sessionStorage`. Unset = local/dev mode (open, with a startup warning). |
+| Public within limits | `/`, `/d/:id`, `/brief`, `/alerts` pages, `GET /api/meta`, shared-screen reads, `/api/events`, `/api/ask`, `/api/brief` stay reachable for visitors. No CORS headers are sent: cross-origin JS cannot read API responses, and admin endpoints need the custom token header. |
+| Ops summary | `GET /api/ops` (admin) returns shares total + funnel (`share_created`, `shared_view`, `brief_view`, `cta_click`, `fork_started`), briefings total/today by generator, alerts total/active/paused/triggers/triggers today, LLM calls used today vs limits, uptime and guard mode. |
+
+Not covered by the guard: no user accounts or per-person quotas (limits are per IP + global), no CAPTCHA/bot detection, no WAF or DDoS protection (use the reverse proxy/platform), no provider-side spend alerting beyond the daily caps, and in-memory rate-limit windows reset on restart (daily budgets persist).
+
+Single-container deploy:
+
+```bash
+docker build -f examples/openui-terminal/Dockerfile -t rtk-pilot .
+docker run -d --name rtk-pilot -p 8792:8792 -v rtk-pilot-data:/data \
+  --env-file pilot.env rtk-pilot
+# put TLS / reverse proxy in front of :8792; add TRUST_PROXY=1 and PUBLIC_BASE_URL
+```
+
+The image starts `examples/live-server.ts` on `:8791` and the OpenUI server on `:8792` in one Bun container and keeps SQLite on the `/data` volume. `pilot.env.example` lists every variable. (Docker is not installed in this workspace, so the image build itself was not run here; `bun run example:openui:build` and both processes are tested directly.)
+
+Pre-flight before posting the link:
+
+1. Set `ADMIN_TOKEN`, `LLM_API_KEY` (with a provider-side spend limit), `PUBLIC_BASE_URL`, and `TRUST_PROXY=1` when behind a proxy.
+2. Open `/brief`, share a screen from the terminal and open `/d/:id` → fork CTA; unlock `/alerts` → parse an example → confirm → Check now. Try the demo rule `Alert me when BTC funding on Binance is above -1%` — it fires on the next check.
+3. Read `curl -sS -H "x-admin-token: $ADMIN_TOKEN" http://localhost:8792/api/ops` and confirm the counters move.
+4. Exhaust a small cap on a staging copy (`LLM_ASK_MAX_PER_IP_PER_DAY=1`, `RL_ASK_PER_MIN=2`) to see 429s and the briefing template fallback; `server/guard.test.ts` covers the same logic.
+
+```bash
+curl -sS -H "x-admin-token: $ADMIN_TOKEN" http://localhost:8792/api/ops
+```
+
 ## Run
 
 ```bash
@@ -314,6 +350,9 @@ Server environment:
 | `ALERT_EVAL_MS` | `15000` | evaluator interval (min 5000); `POST /api/alerts/evaluate` runs it on demand |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | — | optional Telegram delivery for fired alerts (`ALERT_TELEGRAM_*` aliases); unset = local inbox |
 | `PUBLIC_BASE_URL` | — | optional base URL appended as a link in Telegram alert messages |
+| `ADMIN_TOKEN` | — | protects `/api/alerts*` and `/api/ops` via `x-admin-token` / Bearer; `/alerts` asks once per tab; unset = open local mode with a startup warning |
+| `TRUST_PROXY` | — | `1` behind a reverse proxy: take the first `X-Forwarded-For` hop for per-IP limits |
+| `RL_*`, `LLM_*_MAX_*`, `SHARES_MAX_PER_IP_PER_DAY` | see Public pilot | per-minute IP limits and daily budgets; `0` disables one cap |
 
 ## Eval
 
@@ -375,7 +414,7 @@ What each feature deliberately does not cover yet.
 - Needs an OpenAI-compatible model key (`/api/ask` → 503 without it). The eval is small: 14/15 questions on `deepseek-flash` with thinking off over 2 runs; when a program has an orphaned statement the piece is dropped and reported in diagnostics, never executed.
 - Data covers only the 4 Query tools: top-50 regime universe, Binance funding/matrix rows and tracked liquidation pairs. Everything else is out of scope.
 - History keeps the last 7 messages. Generated views have no interactive filters or forms; windows and sorting are model-picked, tables sort in place.
-- No auth, per-user rate limits or cost caps.
+- No user accounts; abuse control is per-IP rate limits and per-IP/global daily model budgets (see Public pilot). Model calls can still be slow or fail.
 
 ### Regime map
 - Universe: top 50 Binance USD-M perps by 24h quote volume at server start, refreshed every 10 min. Other assets are absent.
@@ -386,23 +425,23 @@ What each feature deliberately does not cover yet.
 
 ### Share & fork
 - Stores the OpenUI Lang program, not numbers: recipients see fresh data. Programs are re-parsed against the current library, so later component changes can break old links.
-- No auth, ownership, edit, delete, expiry, moderation or rate limit; anyone with the unlisted 12-char link can view it. Stats are aggregate counts only; forks are not stored as a graph.
+- No auth, ownership, edit, delete, expiry or moderation; anyone with the unlisted 12-char link can view it. Creating a share is rate-limited (20/min) and capped at 100/day per IP. Stats are aggregate counts only; forks are not stored as a graph.
 - Per-link OG meta is injected by the Bun server (`:8792`), not by the Vite dev server (`:5192`).
 
 ### Morning briefing
 - One cached program per UTC day + watchlist (1–6 symbols); "morning" is UTC, not the reader's timezone. No scheduled push/email and no account sync: the watchlist lives in browser `localStorage`.
 - The brief is a program, not a snapshot — data is live; Regenerate creates a new share and leaves old links intact. Model-first with deterministic template fallback (`generator: model | template`).
 - Watchlist symbols outside the top-50 regime universe get no regime row.
-- `brief_view` counts reads; per-person next-day return cannot be measured without accounts.
+- `brief_view` counts reads; per-person next-day return cannot be measured without accounts. If the daily brief model budget is exhausted, `/brief` serves the deterministic template.
 
 ### Alerts
 - Only the six supported metrics, 1–4 conditions, flat `AND`/`OR` (no nesting/`NOT`), request ≤ 400 chars. Parsing by the model can misread ambiguous wording — the confirm card is the guardrail; unsupported → 422.
 - Per-asset liquidations cover only the majors tracked by `/api/liquidations`; `ALL` means those majors, not the whole market.
 - Evaluation is polled every 15 s inside one process: spikes between polls can be missed, triggers during downtime are not replayed, and there is no distributed lease.
-- No auth, ownership or rate limits. Telegram uses one server-side chat id (env), otherwise triggers stay in the local inbox; failed Telegram delivery is not retried. Inbox keeps the 25 latest triggers; deleting an alert deletes its triggers.
+- With `ADMIN_TOKEN` set, all `/api/alerts*` endpoints need the admin token (the `/alerts` page asks once per tab); unset, they are open (local mode). One shared desk: no per-user accounts or ownership. Telegram uses one server-side chat id (env), otherwise triggers stay in the local inbox; failed Telegram delivery is not retried. Inbox keeps the latest 25 triggers; deleting an alert deletes its triggers.
 
 ### Stack
-- Demo, not a hosted service: one Bun process, SQLite in `data/` (gitignored), public exchange APIs without keys (can throttle or fail), no auth/SLA/monitoring.
+- Demo, not a hosted service: one Bun process, SQLite in `data/` (gitignored), public exchange APIs without keys (can throttle or fail). The public-pilot guard adds per-IP limits, daily LLM budgets and admin gating (see Public pilot); there are still no accounts, SLA or monitoring.
 - Reasoning is off by default (`LLM_THINKING=disabled`); tests use `deepseek-flash` only for now. `@openuidev/svelte-lang@1.3.2` needs Svelte `^5.50.3` (repo: 5.59.1) and lacks React-only provenance/data-source hooks and observability publishing.
 
 ## Files
@@ -417,8 +456,10 @@ What each feature deliberately does not cover yet.
 - `src/lib/AlertView.svelte`, `src/lib/alert-rule.ts` — alerts page and the rule
   schema/evaluator shared by client and server; `tests/alert-rule.test.ts`.
 - `server.ts` — model streaming, share API + OG meta injection, briefing API,
-  alerts API + evaluator start, RTK proxy, static serving. `server/shares.ts`
-  is the SQLite store for shared screens, briefing slots and funnel events;
+  alerts API + evaluator start, RTK proxy, static serving. `server/guard.ts`
+  holds the rate limiter, SQLite daily budgets, admin auth and client-IP
+  resolution; `server/shares.ts` is the SQLite store for shared screens,
+  briefing slots and funnel events;
   `server/briefings.ts` composes and caches the briefing; `server/program.ts`
   validates programs and extracts titles; `server/alert-parser.ts` turns words
   into rules; `server/alerts.ts` stores/evaluates/delivers alerts. Each has a
@@ -426,5 +467,7 @@ What each feature deliberately does not cover yet.
 - `examples/regime/` (in `examples/`) — pure regime classification, collector
   and unit tests, used by `examples/live-server.ts`.
 - `scripts/eval.ts`, `tests/contracts.test.ts` — mini eval and contract tests.
+- `Dockerfile`, `pilot.env.example` — single-container pilot image and the
+  full environment template.
 - `docs/` — screenshots: funding, liquidations, regime map, shared screen,
   morning briefing, alerts.

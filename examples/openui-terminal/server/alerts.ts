@@ -197,6 +197,39 @@ export class AlertStore {
     return row?.count ?? 0;
   }
 
+  /** Compact counters for /api/ops. */
+  getSummary(now = Date.now()): {
+    total: number;
+    active: number;
+    paused: number;
+    triggers: number;
+    triggersToday: number;
+  } {
+    const rows = this.db
+      .prepare("SELECT status, COUNT(*) AS count FROM alerts GROUP BY status")
+      .all() as Array<{ status: string; count: number }>;
+    let active = 0;
+    let paused = 0;
+    for (const row of rows) {
+      if (row.status === "active") active = row.count;
+      else if (row.status === "paused") paused = row.count;
+    }
+    const date = new Date(now);
+    const startOfDay = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+    const triggersToday = (
+      this.db
+        .prepare("SELECT COUNT(*) AS count FROM alert_triggers WHERE ts >= ?")
+        .get(startOfDay) as { count: number }
+    ).count;
+    return {
+      total: active + paused,
+      active,
+      paused,
+      triggers: this.countTriggers(),
+      triggersToday,
+    };
+  }
+
   listTriggers(limit = 20): AlertTriggerRecord[] {
     const rows = this.triggersStmt.all(limit) as TriggerRow[];
     return rows.map((row) => ({

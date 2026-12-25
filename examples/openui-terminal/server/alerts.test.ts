@@ -63,6 +63,12 @@ describe("AlertStore", () => {
       expect(store.get(created.id)).toBeNull();
       expect(store.listTriggers()).toHaveLength(0);
       expect(store.delete(created.id)).toBe(false);
+
+      const second = store.create({ rule: fundingRule });
+      store.setStatus(second.id, "paused");
+      const third = store.create({ rule: fundingRule });
+      store.recordTrigger(third.id, 1_600, "now", [], "local");
+      expect(store.getSummary(1_650)).toMatchObject({ total: 2, active: 1, paused: 1, triggers: 1 });
     } finally {
       store.close();
     }

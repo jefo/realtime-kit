@@ -59,11 +59,68 @@
   let actionError = $state<string | null>(null);
   let textareaEl: HTMLTextAreaElement | undefined = $state();
 
+  // Pilot admin gate: when ADMIN_TOKEN is set on the server, alert management
+  // endpoints return 401 until the token is supplied (kept per tab).
+  let adminToken = $state("");
+  let tokenInput = $state("");
+  let authRequired = $state(false);
+  let tokenError = $state<string | null>(null);
+  let unlocking = $state(false);
+
   onMount(() => {
+    try {
+      adminToken = window.sessionStorage.getItem("rtk-admin-token") ?? "";
+    } catch {
+      // ignore unavailable storage
+    }
     void refreshAlerts(false);
-    const timer = window.setInterval(() => void refreshAlerts(true), 10_000);
+    const timer = window.setInterval(() => {
+      if (!authRequired) void refreshAlerts(true);
+    }, 10_000);
     return () => window.clearInterval(timer);
   });
+
+  function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return { ...extra, ...(adminToken ? { "x-admin-token": adminToken } : {}) };
+  }
+
+  function isUnauthorized(response: Response): boolean {
+    if (response.status !== 401) return false;
+    authRequired = true;
+    return true;
+  }
+
+  async function unlockAlerts() {
+    if (unlocking) return;
+    const token = tokenInput.trim();
+    if (!token) return;
+    unlocking = true;
+    tokenError = null;
+    adminToken = token;
+    try {
+      window.sessionStorage.setItem("rtk-admin-token", token);
+    } catch {
+      // ignore unavailable storage
+    }
+    await refreshAlerts(false);
+    if (authRequired) {
+      tokenError = "That token was not accepted.";
+      adminToken = "";
+      try {
+        window.sessionStorage.removeItem("rtk-admin-token");
+      } catch {
+        // ignore
+      }
+    } else {
+      tokenInput = "";
+    }
+    unlocking = false;
+  }
+
+  function handleUnlock(event: SubmitEvent) {
+    event.preventDefault();
+    void unlockAlerts();
+  }
 
   function errorText(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -81,12 +138,16 @@
 
   async function refreshAlerts(silent: boolean) {
     try {
-      const response = await fetch("/api/alerts");
+      const response = await fetch("/api/alerts", {
+        headers: adminToken ? { "x-admin-token": adminToken } : undefined,
+      });
+      if (isUnauthorized(response)) return;
       if (!response.ok) throw new Error(`Failed to load alerts (${response.status})`);
       const data = (await response.json()) as AlertsPayload;
       alerts = data.alerts ?? [];
       triggers = data.triggers ?? [];
       stats = data.stats ?? { total: 0, active: 0, paused: 0, triggers: 0 };
+      authRequired = false;
       loadError = null;
     } catch (error) {
       if (!silent) loadError = errorText(error);
@@ -112,9 +173,10 @@
     try {
       const response = await fetch("/api/alerts/parse", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ text: value }),
       });
+      if (isUnauthorized(response)) return;
       const data = (await response.json().catch(() => null)) as
         | { rule?: AlertRule; description?: string; error?: string; details?: string[] }
         | null;
@@ -147,9 +209,10 @@
     try {
       const response = await fetch("/api/alerts", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ rule: parsed.rule, text: text.trim() }),
       });
+      if (isUnauthorized(response)) return;
       const data = (await response.json().catch(() => null)) as
         | { alert?: AlertRecord; error?: string; details?: string[] }
         | null;
@@ -173,7 +236,11 @@
     evaluating = true;
     actionError = null;
     try {
-      const response = await fetch("/api/alerts/evaluate", { method: "POST" });
+      const response = await fetch("/api/alerts/evaluate", {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (isUnauthorized(response)) return;
       const data = (await response.json().catch(() => null)) as
         | { checkedAt?: number; error?: string }
         | null;
@@ -193,9 +260,10 @@
     try {
       const response = await fetch(`/api/alerts/${encodeURIComponent(alert.id)}`, {
         method: "PATCH",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ status: next }),
       });
+      if (isUnauthorized(response)) return;
       if (!response.ok) throw new Error(`Could not update the alert (${response.status})`);
       await refreshAlerts(true);
     } catch (error) {
@@ -208,7 +276,9 @@
     try {
       const response = await fetch(`/api/alerts/${encodeURIComponent(alert.id)}`, {
         method: "DELETE",
+        headers: authHeaders(),
       });
+      if (isUnauthorized(response)) return;
       if (!response.ok) throw new Error(`Could not delete the alert (${response.status})`);
       await refreshAlerts(true);
     } catch (error) {
@@ -217,6 +287,36 @@
   }
 </script>
 
+{#if authRequired}
+  <section class="alerts-stage">
+    <p class="kicker">Alerts · protected desk</p>
+    <h1 class="alerts-title">This alerts desk is protected.</h1>
+    <p class="alerts-lede">
+      Enter the pilot admin token to manage alerts. Shared screens and the morning briefing stay
+      open to everyone.
+    </p>
+    <form class="auth-card" onsubmit={handleUnlock}>
+      <label class="alerts-label" for="admin-token">Admin token</label>
+      <div class="auth-row">
+        <input
+          id="admin-token"
+          class="auth-input"
+          type="password"
+          bind:value={tokenInput}
+          placeholder="ADMIN_TOKEN"
+          autocomplete="current-password"
+          disabled={unlocking}
+        />
+        <button type="submit" class="ask-button" disabled={unlocking || !tokenInput.trim()}>
+          {unlocking ? "Checking…" : "Unlock alerts"}
+        </button>
+      </div>
+      {#if tokenError}
+        <p class="alerts-error">{tokenError}</p>
+      {/if}
+    </form>
+  </section>
+{:else}
 <section class="alerts-stage">
   <p class="kicker">Alerts · word → rule → signal</p>
   <h1 class="alerts-title">Say the condition. Confirm the rule. Get pinged.</h1>
@@ -417,6 +517,7 @@
     {/if}
   </section>
 </section>
+{/if}
 
 <style>
   .alerts-stage {
@@ -864,6 +965,42 @@
     font-size: 12px;
     line-height: 1.5;
     overflow-wrap: anywhere;
+  }
+
+  .auth-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 520px;
+    margin-top: 24px;
+    padding: 14px 16px;
+    border: 1px solid var(--rtk-border, #232b35);
+    border-radius: 14px;
+    background: var(--rtk-panel, #11161c);
+  }
+
+  .auth-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .auth-input {
+    flex: 1 1 200px;
+    min-width: 0;
+    padding: 9px 12px;
+    border: 1px solid var(--rtk-border-strong, #313c4a);
+    border-radius: 10px;
+    outline: none;
+    background: var(--rtk-bg, #0b0e11);
+    color: var(--rtk-text, #e6e9ee);
+    font-family: var(--rtk-mono, ui-monospace, SFMono-Regular, monospace);
+    font-size: 12px;
+  }
+
+  .auth-input:focus {
+    border-color: rgba(212, 175, 55, 0.55);
   }
 
   @media (max-width: 680px) {

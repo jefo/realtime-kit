@@ -132,6 +132,12 @@ describe("ShareStore", () => {
       expect(replaced?.generator).toBe("template");
 
       expect(store.getBriefing("2026-12-26|BTC,ETH,SOL")).toBeNull();
+
+      const funnel = store.getShareFunnel();
+      expect(funnel.total).toBe(2);
+      expect(funnel.events).toMatchObject({ share_created: 2, shared_view: 0 });
+      const stats = store.getBriefingStats("2026-12-25");
+      expect(stats).toEqual({ total: 1, today: 1, model: 0, template: 1 });
     } finally {
       store.close();
     }

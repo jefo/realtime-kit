@@ -160,12 +160,17 @@ export class BriefingManager {
 
   async get(
     watchlistInput: unknown,
-    options: { refresh?: boolean } = {},
+    options: {
+      refresh?: boolean;
+      /** Optional per-call override of the model caller (e.g. budget-checked, IP-aware). */
+      complete?: (messages: BriefingMessage[]) => Promise<string>;
+    } = {},
   ): Promise<BriefingResult> {
     const watchlist = normalizeWatchlist(watchlistInput);
     const nowMs = this.now();
     const dateKey = utcDateKey(nowMs);
     const slot = briefingSlot(watchlist, nowMs);
+    const complete = options.complete ?? this.complete;
 
     if (!options.refresh) {
       const existing = this.store.getBriefing(slot);
@@ -189,7 +194,7 @@ export class BriefingManager {
       }
       const inflight = this.pending.get(slot);
       if (inflight) return inflight;
-      const task = this.create(watchlist, dateKey, slot);
+      const task = this.create(watchlist, dateKey, slot, complete);
       this.pending.set(slot, task);
       task.then(
         () => this.pending.delete(slot),
@@ -198,18 +203,19 @@ export class BriefingManager {
       return task;
     }
 
-    return this.create(watchlist, dateKey, slot);
+    return this.create(watchlist, dateKey, slot, complete);
   }
 
   private async create(
     watchlist: string[],
     dateKey: string,
     slot: string,
+    complete: (messages: BriefingMessage[]) => Promise<string>,
   ): Promise<BriefingResult> {
     let program: string;
     let generator: "model" | "template" = "model";
     try {
-      const raw = await this.complete(
+      const raw = await complete(
         buildBriefingMessages(watchlist, dateKey, this.systemPrompt),
       );
       const candidate = extractProgramFromCompletion(raw);
