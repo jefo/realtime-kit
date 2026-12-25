@@ -22,13 +22,18 @@ with a working terminal view instead of prose. This example pairs
   dashboard for the day (24h liquidations, 4h regime map, watchlist rows,
   funding extremes), saves it as a share, caches it per UTC day + watchlist, and
   lets the reader regenerate or fork it.
+- **Natural-language alerts.** `/alerts` turns a sentence into a validated JSON
+  rule, shows a confirm card, and a deterministic server evaluator checks armed
+  rules against live Realtime Kit data every 15 s. Triggers land in the local
+  inbox or in Telegram when a bot token is configured.
 
 ![Short-squeeze radar: the regime map highlights the short-squeeze quadrant](docs/screenshot-regime.png)
 
 More: [funding answer](docs/screenshot.png) ·
 [liquidations answer](docs/screenshot-liquidations.png) ·
 [shared live screen](docs/screenshot-shared.png) ·
-[morning briefing](docs/screenshot-briefing.png).
+[morning briefing](docs/screenshot-briefing.png) ·
+[alerts](docs/screenshot-alerts.png).
 
 ## How it works
 
@@ -213,6 +218,70 @@ curl -sS -X POST http://localhost:8792/api/brief \
 curl -sS http://localhost:8792/api/shares/<shareId>/stats
 ```
 
+## Alerts — the conversion slice
+
+![Alerts page: armed BTC funding rule and its triggered inbox entry](docs/screenshot-alerts.png)
+
+`/alerts` is the "word → rule → signal" operation: the model is used **once**,
+at creation, to translate a trader's sentence into a strict rule; after the
+user confirms, a deterministic evaluator checks the rule against live data and
+never calls a model again.
+
+Supported rule conditions (validated by `src/lib/alert-rule.ts`):
+
+| metric | fields | meaning |
+|---|---|---|
+| `funding_rate` | `asset`, `venue` (`binance`/`okx`/`bybit`), `op`, `value` | current 8h funding percent on one venue |
+| `funding_spread` | `asset`, `op`, `value` | max − min funding percent across venues |
+| `price_change` | `asset`, `window` (`15m`/`1h`/`4h`), `op`, `value` | percent price change in the window |
+| `oi_change` | `asset`, `window`, `op`, `value` | percent open-interest change in the window |
+| `liquidation_total` | `asset` (`ALL` or a symbol), `window` (`1h`/`4h`/`12h`/`24h`), `op`, `value` | liquidated USD in the window |
+| `regime` | `asset`, `window`, `op` (`==`/`!=`), `value` (`new_longs`/`short_squeeze`/`new_shorts`/`long_flush`) | regime-map quadrant |
+
+Rules combine 1–4 conditions with `AND` / `OR`, carry a title, and a cooldown
+(60–86 400 s, default 1800). Example:
+
+```json
+{
+  "title": "BTC OKX funding spike",
+  "logic": "AND",
+  "conditions": [{ "metric": "funding_rate", "asset": "BTC", "venue": "okx", "op": ">", "value": 0.05 }],
+  "cooldownSec": 1800
+}
+```
+
+- **Parse:** `POST /api/alerts/parse { text }` asks the model (JSON mode,
+  `thinking: disabled`, `temperature: 0`) for the rule, validates it with Zod,
+  and retries once with validation feedback if needed. Unsupported requests
+  return 422 with the model's reason; a missing key is 503, model failure 502.
+  `server/alert-parser.ts` holds the schema description and five examples.
+- **Confirm & arm:** the UI shows an `AlertConfirmCard` with the human-readable
+  conditions, logic, cooldown and original wording (Edit wording / Cancel /
+  Confirm & arm alert). Confirming calls `POST /api/alerts { rule, text }`,
+  which re-validates and stores it in the `alerts` table (`SHARE_DB`).
+- **Evaluate:** `AlertEngine` (`server/alerts.ts`) runs every `ALERT_EVAL_MS`
+  (default 15 000 ms) and on `POST /api/alerts/evaluate` ("Check now"). It loads
+  only the regime windows active rules need from `/api/funding-matrix`,
+  `/api/liquidations` and `/api/regime-map`, evaluates each active rule, skips
+  rules still inside their cooldown, and records a trigger in `alert_triggers`
+  with a summary of the values that fired. Rules with missing market data never
+  match.
+- **Delivery:** by default the trigger stays in the local inbox. With
+  `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` (or `ALERT_TELEGRAM_*`), the same
+  summary is sent through the Telegram Bot API (`PUBLIC_BASE_URL` adds a link
+  to `/alerts`); if delivery fails, the trigger is still recorded as `local`.
+- **Manage:** `GET /api/alerts` returns alerts, the latest 25 triggers and
+  stats; `PATCH /api/alerts/:id { status: "active" | "paused" }` pauses or
+  resumes; `DELETE /api/alerts/:id` removes an alert and its triggers. The page
+  polls the list every 10 s while open.
+
+```bash
+curl -sS -X POST http://localhost:8792/api/alerts/parse \
+  -H 'content-type: application/json' \
+  -d '{"text":"Alert me when BTC funding on OKX goes above 0.05% per 8h"}'
+# → {"rule":{…},"description":"BTC OKX funding (8h) > 0.05%"}
+```
+
 ## Run
 
 ```bash
@@ -241,7 +310,10 @@ Server environment:
 | `LLM_MAX_TOKENS` | `4096` | output cap; only matters when thinking is enabled |
 | `RTK_URL` | `http://localhost:8791` | where `examples/live-server.ts` runs |
 | `PORT` | `8792` | OpenUI server port |
-| `SHARE_DB` | `examples/openui-terminal/data/shares.db` | SQLite file for shared screens and funnel events; created on start |
+| `SHARE_DB` | `examples/openui-terminal/data/shares.db` | SQLite file for shared screens, briefing slots, funnel events, alerts and triggers; created on start |
+| `ALERT_EVAL_MS` | `15000` | evaluator interval (min 5000); `POST /api/alerts/evaluate` runs it on demand |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | — | optional Telegram delivery for fired alerts (`ALERT_TELEGRAM_*` aliases); unset = local inbox |
+| `PUBLIC_BASE_URL` | — | optional base URL appended as a link in Telegram alert messages |
 
 ## Eval
 
@@ -280,7 +352,10 @@ reasoning tokens. Thinking is off by default so tests stay fast and cheap;
 
 The briefing prompt is not part of the 15-question terminal eval; its generator
 is covered by `server/briefings.test.ts` (clean fallback, model pass-through,
-cache, refresh) and the browser flow is exercised end-to-end.
+cache, refresh) and the browser flow is exercised end-to-end. Alerts have their
+own unit coverage (`tests/alert-rule.test.ts`, `server/alert-parser.test.ts`,
+`server/alerts.test.ts`): schema validation, evaluation semantics, JSON parsing
+with retry, store/cooldown/pause/delivery behaviour.
 
 An earlier revision of the prompt (three tools, nine components) passed 8/12 on
 `flash`. It was not teaching that unreachable blocks are dropped, so some turns
@@ -324,6 +399,14 @@ prompt tuning.
   deterministic template, so `generator` tells you which path produced today's
   brief. With no users/accounts yet, `brief_view`/`cta_click` measure operations
   but not per-person next-day return.
+- **Alerts are deterministic after confirmation.** The model only turns words
+  into JSON at creation; if it returns an unclean rule the API says so and the
+  user can reword. Evaluation uses fixed metrics and operators, enforces
+  cooldown, skips paused alerts and treats missing data as "not matched".
+  Limits: the evaluator runs inside one server process (no distributed lease),
+  there is no auth or per-user ownership/rate limiting, Telegram delivery needs
+  your own bot token/chat id, and outbound-only delivery is available (no email
+  or web push yet).
 - **Peer version.** `@openuidev/svelte-lang@1.3.2` needs `svelte ^5.50.3`; this
   repo uses 5.59.1.
 
@@ -336,13 +419,17 @@ prompt tuning.
   tools and prompt from one set of contracts.
 - `src/lib/components/` — the eleven Svelte components.
 - `src/lib/tools.ts`, `src/lib/format.ts` — Query tools and value formatting.
+- `src/lib/AlertView.svelte`, `src/lib/alert-rule.ts` — alerts page and the rule
+  schema/evaluator shared by client and server; `tests/alert-rule.test.ts`.
 - `server.ts` — model streaming, share API + OG meta injection, briefing API,
-  RTK proxy, static serving. `server/shares.ts` is the SQLite store for shared
-  screens, briefing slots and funnel events; `server/briefings.ts` composes and
-  caches the briefing; `server/program.ts` validates programs and extracts
-  titles. Each has a `*.test.ts` next to it.
+  alerts API + evaluator start, RTK proxy, static serving. `server/shares.ts`
+  is the SQLite store for shared screens, briefing slots and funnel events;
+  `server/briefings.ts` composes and caches the briefing; `server/program.ts`
+  validates programs and extracts titles; `server/alert-parser.ts` turns words
+  into rules; `server/alerts.ts` stores/evaluates/delivers alerts. Each has a
+  `*.test.ts` next to it.
 - `examples/regime/` (in `examples/`) — pure regime classification, collector
   and unit tests, used by `examples/live-server.ts`.
 - `scripts/eval.ts`, `tests/contracts.test.ts` — mini eval and contract tests.
 - `docs/` — screenshots: funding, liquidations, regime map, shared screen,
-  morning briefing.
+  morning briefing, alerts.

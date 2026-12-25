@@ -1,5 +1,8 @@
 import { fileURLToPath } from "node:url";
+import { AlertRuleSchema } from "./src/lib/alert-rule";
 import { systemPrompt } from "./src/lib/prompt";
+import { parseAlertWithModel } from "./server/alert-parser";
+import { AlertEngine, AlertStore, loadMarketSnapshot } from "./server/alerts";
 import {
   BriefingManager,
   normalizeWatchlist,
@@ -47,6 +50,12 @@ function thinkingField(): Record<string, unknown> {
 
 const SHARE_DB =
   process.env.SHARE_DB ?? fileURLToPath(new URL("./data/shares.db", import.meta.url));
+const ALERT_EVAL_MS = Number(process.env.ALERT_EVAL_MS ?? 15_000);
+const TELEGRAM_BOT_TOKEN =
+  process.env.TELEGRAM_BOT_TOKEN ?? process.env.ALERT_TELEGRAM_BOT_TOKEN ?? "";
+const TELEGRAM_CHAT_ID =
+  process.env.TELEGRAM_CHAT_ID ?? process.env.ALERT_TELEGRAM_CHAT_ID ?? "";
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL ?? "").replace(/\/$/, "");
 const MAX_SHARE_QUESTION_CHARS = 600;
 const MAX_SHARE_PROGRAM_CHARS = 20_000;
 const shareStore = new ShareStore(SHARE_DB);
@@ -146,9 +155,21 @@ async function readJsonBody(request: Request, maxChars: number): Promise<unknown
   }
 }
 
-/** Non-streaming completion used to compose the morning briefing. */
-async function completeChat(messages: BriefingMessage[]): Promise<string> {
+/** Non-streaming completion used to compose briefings and parse alert rules. */
+async function completeChat(
+  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
+  options: { json?: boolean; temperature?: number; maxTokens?: number } = {},
+): Promise<string> {
   if (!LLM_API_KEY) throw new Error("LLM_API_KEY is not set");
+  const payload: Record<string, unknown> = {
+    model: LLM_MODEL,
+    messages,
+    stream: false,
+    temperature: options.temperature ?? 0.3,
+    max_tokens: options.maxTokens ?? 2500,
+    ...thinkingField(),
+  };
+  if (options.json) payload.response_format = { type: "json_object" };
   const response = await fetch(`${LLM_API_BASE}/chat/completions`, {
     method: "POST",
     headers: {
@@ -156,24 +177,17 @@ async function completeChat(messages: BriefingMessage[]): Promise<string> {
       accept: "application/json",
       authorization: `Bearer ${LLM_API_KEY}`,
     },
-    body: JSON.stringify({
-      model: LLM_MODEL,
-      messages,
-      stream: false,
-      temperature: 0.3,
-      max_tokens: 2500,
-      ...thinkingField(),
-    }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(60_000),
   });
   if (!response.ok) {
     const text = await response.text().catch(() => "");
     throw new Error(`LLM ${response.status}: ${text.slice(0, 200)}`);
   }
-  const payload = (await response.json()) as {
+  const data = (await response.json()) as {
     choices?: Array<{ message?: { content?: unknown } }>;
   };
-  const content = payload.choices?.[0]?.message?.content;
+  const content = data.choices?.[0]?.message?.content;
   return typeof content === "string" ? content : "";
 }
 
@@ -195,6 +209,96 @@ async function handleBrief(request: Request): Promise<Response> {
       refresh: input.refresh === true,
     }),
   );
+}
+
+const alertStore = new AlertStore(SHARE_DB);
+
+/** Sends fired alerts to Telegram when configured; otherwise they stay in the local inbox. */
+async function deliverAlert(
+  alert: { title: string },
+  trigger: { summary: string; ts: number },
+): Promise<string> {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return "local";
+  const link = PUBLIC_BASE_URL ? `\n${PUBLIC_BASE_URL}/alerts` : "";
+  const response = await fetch(
+    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        chat_id: TELEGRAM_CHAT_ID,
+        text: `🔔 ${alert.title}\n${trigger.summary}${link}`,
+        disable_web_page_preview: true,
+      }),
+      signal: AbortSignal.timeout(10_000),
+    },
+  );
+  if (!response.ok) throw new Error(`Telegram HTTP ${response.status}`);
+  return "telegram";
+}
+
+const alertEngine = new AlertEngine({
+  store: alertStore,
+  loadSnapshot: (windows) => loadMarketSnapshot(RTK_URL, windows),
+  deliver: deliverAlert,
+  intervalMs: ALERT_EVAL_MS,
+  log: (message) => console.log(message),
+});
+
+async function handleAlertParse(request: Request): Promise<Response> {
+  if (!LLM_API_KEY) {
+    return json({ error: "LLM_API_KEY is not set on the server; alerts need a model once to parse words into a rule." }, 503);
+  }
+  const body = await readJsonBody(request, 2_000);
+  const text =
+    body && typeof body === "object" ? (body as { text?: unknown }).text : undefined;
+  if (typeof text !== "string" || text.trim().length < 3 || text.trim().length > 400) {
+    return json({ error: "text must be 3-400 characters" }, 400);
+  }
+  const result = await parseAlertWithModel(text.trim(), completeChat);
+  if (!result.ok) {
+    return json(
+      { error: result.message, kind: result.kind, details: result.details ?? [] },
+      result.kind === "model" ? 502 : 422,
+    );
+  }
+  return json({ rule: result.rule, description: result.description });
+}
+
+async function handleAlertCreate(request: Request): Promise<Response> {
+  const body = await readJsonBody(request, 8_000);
+  const input =
+    body && typeof body === "object" ? (body as { rule?: unknown; text?: unknown }) : {};
+  const parsed = AlertRuleSchema.safeParse(input.rule);
+  if (!parsed.success) {
+    return json(
+      {
+        error: "Invalid alert rule",
+        details: parsed.error.issues.map(
+          (issue) => `${issue.path.join(".") || "rule"}: ${issue.message}`,
+        ),
+      },
+      400,
+    );
+  }
+  const text = typeof input.text === "string" ? input.text.trim().slice(0, 400) : "";
+  const alert = alertStore.create({ rule: parsed.data, text });
+  return json({ alert }, 201);
+}
+
+function alertsResponse(): Response {
+  const alerts = alertStore.list();
+  const triggers = alertStore.listTriggers(25);
+  return json({
+    alerts,
+    triggers,
+    stats: {
+      total: alerts.length,
+      active: alerts.filter((alert) => alert.status === "active").length,
+      paused: alerts.filter((alert) => alert.status === "paused").length,
+      triggers: alertStore.countTriggers(),
+    },
+  });
 }
 
 async function createShare(request: Request): Promise<Response> {
@@ -478,6 +582,8 @@ async function staticResponse(pathname: string): Promise<Response> {
   return await indexHtmlResponse();
 }
 
+alertEngine.start();
+
 const server = Bun.serve({
   port: PORT,
   hostname: "0.0.0.0",
@@ -521,6 +627,44 @@ const server = Bun.serve({
         return await handleBrief(request);
       }
 
+      if (url.pathname === "/api/alerts/parse") {
+        if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+        return await handleAlertParse(request);
+      }
+
+      if (url.pathname === "/api/alerts/evaluate") {
+        if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+        return json(await alertEngine.evaluateOnce());
+      }
+
+      if (url.pathname === "/api/alerts") {
+        if (request.method === "GET") return alertsResponse();
+        if (request.method === "POST") return await handleAlertCreate(request);
+        return json({ error: "Method not allowed" }, 405);
+      }
+
+      const alertApi = url.pathname.match(/^\/api\/alerts\/([A-Za-z0-9_-]{8,32})$/);
+      if (alertApi) {
+        if (request.method === "PATCH") {
+          const body = await readJsonBody(request, 1_000);
+          const status =
+            body && typeof body === "object"
+              ? (body as { status?: unknown }).status
+              : undefined;
+          if (status !== "active" && status !== "paused") {
+            return json({ error: "status must be active or paused" }, 400);
+          }
+          const alert = alertStore.setStatus(alertApi[1], status);
+          return alert ? json({ alert }) : json({ error: "Alert not found" }, 404);
+        }
+        if (request.method === "DELETE") {
+          return alertStore.delete(alertApi[1])
+            ? json({ ok: true })
+            : json({ error: "Alert not found" }, 404);
+        }
+        return json({ error: "Method not allowed" }, 405);
+      }
+
       const sharePage = url.pathname.match(/^\/d\/([A-Za-z0-9_-]{8,32})\/?$/);
       if (sharePage && (request.method === "GET" || request.method === "HEAD")) {
         const record = shareStore.getShare(sharePage[1]);
@@ -540,6 +684,17 @@ const server = Bun.serve({
           title: "Morning briefing · RTK Ask",
           description:
             "Today's perpetuals briefing: overnight liquidations, open-interest regime, funding and a watchlist.",
+        });
+      }
+
+      if (
+        (url.pathname === "/alerts" || url.pathname === "/alerts/") &&
+        (request.method === "GET" || request.method === "HEAD")
+      ) {
+        return await indexHtmlResponse({
+          title: "Alerts · RTK Ask",
+          description:
+            "Describe a market condition in words. The model turns it into a deterministic rule; you confirm; the server fires when it matches.",
         });
       }
 
@@ -569,6 +724,8 @@ const server = Bun.serve({
 });
 
 async function shutdown(): Promise<void> {
+  alertEngine.stop();
+  alertStore.close();
   shareStore.close();
   await server.stop(true);
   process.exit(0);
@@ -583,5 +740,8 @@ console.log(`Model:           ${LLM_MODEL} @ ${LLM_API_BASE} (thinking: ${LLM_TH
 console.log(`Realtime Kit:    ${RTK_URL} (proxied /api/*, /rt/*, /udf/*)`);
 console.log(`Shares:          POST /api/shares · GET /d/:id · DB ${SHARE_DB}`);
 console.log(`Briefing:        POST /api/brief → GET /brief`);
+console.log(
+  `Alerts:          POST /api/alerts/parse → confirm → POST /api/alerts · eval every ${Math.round(ALERT_EVAL_MS / 1000)}s · delivery ${TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID ? "telegram" : "local inbox"}`,
+);
 console.log("Dev:  bun run example:openui   (Vite on http://localhost:5192 proxies /api here)");
 console.log("Prod: bun run example:openui:build && bun run example:openui-server");

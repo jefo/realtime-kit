@@ -2,6 +2,7 @@
   import { onMount, tick } from "svelte";
   import { ThemeProvider } from "@rtkit/terminal-kit";
   import type { OpenUIError } from "@openuidev/svelte-lang";
+  import AlertView from "./lib/AlertView.svelte";
   import TurnView from "./lib/TurnView.svelte";
   import type { AskMessage, BriefingResult, SharedScreen, ShareState, Turn } from "./lib/types";
   import "./app.css";
@@ -44,8 +45,8 @@
   let meta = $state<{ model: string; llm: boolean; thinking?: string } | null>(null);
   let turnSeq = 0;
 
-  /** "shared" is the public `/d/:id` view, "brief" the daily `/brief` ritual. */
-  let mode = $state<"terminal" | "shared" | "brief">("terminal");
+  /** "shared" is the public `/d/:id` view, "brief" the `/brief` ritual, "alerts" the `/alerts` page. */
+  let mode = $state<"terminal" | "shared" | "brief" | "alerts">("terminal");
   let sharedStatus = $state<"loading" | "ready" | "missing" | "error">("loading");
   let sharedRecord = $state<SharedScreen | null>(null);
   let sharedTurn = $state<Turn | null>(null);
@@ -73,6 +74,11 @@
         if (data) meta = data;
       })
       .catch(() => undefined);
+
+    if (window.location.pathname === "/alerts" || window.location.pathname === "/alerts/") {
+      mode = "alerts";
+      return;
+    }
 
     if (window.location.pathname === "/brief" || window.location.pathname === "/brief/") {
       mode = "brief";
@@ -442,7 +448,13 @@
       <div class="brand">
         <span class="brand-mark">RTK</span>
         <span class="brand-name">
-          {mode === "shared" ? "Shared screen" : mode === "brief" ? "Morning briefing" : "Ask the terminal"}
+          {mode === "shared"
+            ? "Shared screen"
+            : mode === "brief"
+              ? "Morning briefing"
+              : mode === "alerts"
+                ? "Alerts"
+                : "Ask the terminal"}
         </span>
       </div>
       <div class="topbar-right">
@@ -455,6 +467,11 @@
           {#if meta}
             <span class="chip">{meta.model}</span>
           {/if}
+          <a class="ghost link-button" href="/alerts">Alerts</a>
+          <a class="ghost link-button" href="/">Open terminal</a>
+        {:else if mode === "alerts"}
+          <span class="chip">deterministic engine</span>
+          <a class="ghost link-button" href="/brief">Morning briefing</a>
           <a class="ghost link-button" href="/">Open terminal</a>
         {:else}
           <span class="chip">OpenUI Lang</span>
@@ -462,6 +479,7 @@
             <span class="chip">{meta.model}</span>
           {/if}
           <a class="ghost link-button" href="/brief">Morning briefing</a>
+          <a class="ghost link-button" href="/alerts">Alerts</a>
           {#if turns.length > 0}
             <button type="button" class="ghost" onclick={resetChat} disabled={busy}>New question</button>
           {/if}
@@ -590,6 +608,8 @@
             </div>
           {/if}
         </section>
+      {:else if mode === "alerts"}
+        <AlertView />
       {:else if turns.length === 0}
         <section class="hero">
           <p class="kicker">Realtime Kit × OpenUI</p>

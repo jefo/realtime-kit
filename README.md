@@ -134,7 +134,10 @@ answer can also be shared as a **live link**: `/d/:id` re-renders the saved Open
 Lang program on fresh data and lets the visitor fork it with their own question.
 `/brief` turns the same pieces into a **daily morning briefing**: a watchlist-aware
 dashboard (24h liquidations, 4h regime map, funding extremes) composed once per
-UTC day and watchlist, cached, regenerable and shareable the same way. It uses
+UTC day and watchlist, cached, regenerable and shareable the same way. `/alerts`
+turns a sentence into a validated JSON rule, shows a confirm card, and a
+deterministic server evaluator checks armed rules against live data every 15 s
+(triggers go to a local inbox, or to Telegram with a bot token). It uses
 `@openuidev/svelte-lang` in the browser and `@openuidev/lang-core` on the server
 for the prompt generated from the same component contracts.
 
